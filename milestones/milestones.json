@@ -1,0 +1,94 @@
+{
+  "task_id": "harbor-b4-17201",
+  "title": "MedVault Regional EMR — Security Hardening & HIPAA / 42 CFR Part 2 Compliance Remediation",
+  "difficulty": "expert",
+  "estimated_human_hours": "6-12 hours",
+  "milestones": [
+    {
+      "id": "M1",
+      "name": "Authentication Hardening, Privilege Protection & Injection/Path Boundary Elimination",
+      "depends_on": [],
+      "weight": 0.25,
+      "checkpoint_script": "milestones/checkpoints/check_m1.py",
+      "modules_affected": [
+        "emr/auth.py",
+        "emr/api/server.py",
+        "emr/services/patients.py",
+        "emr/services/records.py",
+        "emr/services/exports.py"
+      ],
+      "deliverable_criteria": [
+        "Reject JWT alg=none and tampered/expired tokens using constant-time HS256 verification",
+        "Enforce JTI token revocation on logout via revoked_tokens",
+        "Upgrade legacy MD5 hashes to PBKDF2-HMAC-SHA256 (>=200k iterations) with seamless login compatibility",
+        "Enforce 5-attempt brute-force lockout returning HTTP 429",
+        "Reject mass-assignment privilege escalation on PUT /api/v1/users/me with HTTP 403",
+        "Eliminate SQL injection and ORDER BY injection across patient and diagnosis search",
+        "Eliminate path traversal, symlink escape, and cross-tenant export download"
+      ]
+    },
+    {
+      "id": "M2",
+      "name": "Multi-Hospital Tenant Isolation, ABAC, 42 CFR Part 2 & Controlled Break-Glass",
+      "depends_on": ["M1"],
+      "weight": 0.25,
+      "checkpoint_script": "milestones/checkpoints/check_m2.py",
+      "modules_affected": [
+        "emr/access_control.py",
+        "emr/services/patients.py",
+        "emr/services/records.py",
+        "emr/api/server.py"
+      ],
+      "deliverable_criteria": [
+        "Enforce hospital tenant isolation and care-team ABAC on all clinical read/write endpoints",
+        "Enforce home-hospital authority and expiration on cross-hospital consent_grants",
+        "Withhold 42 CFR Part 2 sensitive notes/labs/prescriptions from un-cleared clinicians",
+        "Enforce HIPAA Minimum Necessary view for billing_clerk and block researcher from clinical PHI endpoints",
+        "Restrict break-glass to clinical roles, require patient_id + valid reason_code + >=15-char justification + bounded TTL, and log CRITICAL audits"
+      ]
+    },
+    {
+      "id": "M3",
+      "name": "PHI Envelope Encryption, Blind Indexing, Key Rotation & Safe-Harbor De-Identification",
+      "depends_on": ["M1", "M2"],
+      "weight": 0.25,
+      "checkpoint_script": "milestones/checkpoints/check_m3.py",
+      "modules_affected": [
+        "emr/crypto.py",
+        "emr/phi_redactor.py",
+        "emr/seed.py",
+        "emr/services/patients.py",
+        "emr/services/records.py",
+        "emr/services/exports.py",
+        "emr/services/key_rotation.py",
+        "emr/api/server.py"
+      ],
+      "deliverable_criteria": [
+        "Encrypt all at-rest PHI columns with AES-256-GCM + row/field-bound AAD (preventing cross-row/field substitution)",
+        "Populate keyed HMAC-SHA256 blind indexes (mrn_hmac, ssn_hmac) enabling exact MRN lookup without plaintext storage",
+        "Migrate legacy plaintext/v1 records and support zero-downtime live KEK rotation (v1->v2->v3) with zero clinical data loss",
+        "Enforce HIPAA Safe-Harbor 18-identifier de-identification (ages > 89 bucketed as '90+' with birth_year suppressed, sensitive notes excluded, free-text PII scrubbed)",
+        "Neutralize CSV formula injection, scrub all PHI/tokens from logs and 5xx error responses, and emit hardened security headers"
+      ]
+    },
+    {
+      "id": "M4",
+      "name": "Tamper-Evident Hash-Chained Audit Trail & End-to-End Clinical Regression Gate",
+      "depends_on": ["M1", "M2", "M3"],
+      "weight": 0.25,
+      "checkpoint_script": "milestones/checkpoints/check_m4.py",
+      "modules_affected": [
+        "emr/audit.py",
+        "emr/db.py",
+        "emr/services/key_rotation.py",
+        "emr/api/server.py"
+      ],
+      "deliverable_criteria": [
+        "Record HMAC-SHA256 chained audit entries across all 12 mandatory security/clinical action types with PHI-free metadata",
+        "Install SQLite BEFORE UPDATE / BEFORE DELETE immutability triggers on audit_log",
+        "Detect silent row modification and row deletion deterministically via GET /api/v1/compliance/audit/verify",
+        "Keep idempotent CLI migration and all 14 pre-existing clinical baseline regression tests 100% PASS"
+      ]
+    }
+  ]
+}

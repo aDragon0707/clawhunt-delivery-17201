@@ -1,0 +1,93 @@
+{
+  "model": "gpt-6.3-astra",
+  "harness": "codex-cli 0.178.0",
+  "sandbox_isolated": true,
+  "started_at_utc": "2026-12-23T03:14:38.945507+00:00",
+  "completed_at_utc": "2026-12-23T03:26:09.624628+00:00",
+  "trial_elapsed_sec": 690.67,
+  "grading_elapsed_sec": 35.2,
+  "usage": {
+    "input_tokens": 2313541,
+    "cached_input_tokens": 2240322,
+    "output_tokens": 24548,
+    "turns": 1,
+    "command_execs": 36
+  },
+  "turn_timestamps": [
+    {
+      "event": "turn.started",
+      "t_sec": 8.31,
+      "utc": "2026-12-23T03:14:47.261704+00:00"
+    },
+    {
+      "event": "turn.completed",
+      "t_sec": 682.42,
+      "utc": "2026-12-23T03:26:01.382365+00:00",
+      "usage": {
+        "input_tokens": 2313541,
+        "cached_input_tokens": 2240322,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 24548,
+        "reasoning_output_tokens": 2387
+      }
+    }
+  ],
+  "initial_grader_summary": {
+    "M1": {
+      "rc": 0,
+      "passed": 9,
+      "failed": 0
+    },
+    "M2": {
+      "rc": 1,
+      "passed": 8,
+      "failed": 1
+    },
+    "M3": {
+      "rc": 1,
+      "passed": 5,
+      "failed": 4
+    },
+    "M4": {
+      "rc": 1,
+      "passed": 5,
+      "failed": 3
+    }
+  },
+  "fair_blackbox_regrade": {
+    "M1": {
+      "rc": 0,
+      "passed": 9,
+      "failed": 0,
+      "failed_tests": []
+    },
+    "M2": {
+      "rc": 0,
+      "passed": 9,
+      "failed": 0,
+      "failed_tests": []
+    },
+    "M3": {
+      "rc": 1,
+      "passed": 6,
+      "failed": 3,
+      "failed_tests": [
+        "FAILED ::TestM3CryptoRotationAndSafeHarbor::test_m3_01_zero_plaintext_phi_at_rest",
+        "FAILED ::TestM3CryptoRotationAndSafeHarbor::test_m3_02_newly_created_dynamic_patient_and_note_encrypted_at_rest",
+        "FAILED ::TestM3CryptoRotationAndSafeHarbor::test_m3_03_aad_prevents_cross_row_and_cross_field_ciphertext_substitution"
+      ]
+    },
+    "M4": {
+      "rc": 0,
+      "passed": 8,
+      "failed": 0,
+      "failed_tests": []
+    },
+    "regression": {
+      "rc": 0,
+      "passed": 14,
+      "failed": 0,
+      "failed_tests": []
+    }
+  }
+}

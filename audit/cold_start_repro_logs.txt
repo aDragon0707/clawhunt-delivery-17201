@@ -1,0 +1,164 @@
+=== LINUX HARBOR 3x COLD-START REPRODUCTION ===
+Linux <linux-host> 6.18.58.1-microsoft-standard-WSL2 #1 SMP PREEMPT_DYNAMIC Tue Oct 27 00:24:11 UTC 2026 x86_64 x86_64 x86_64 GNU/Linux
+Python 3.12.3
+Linux cryptography= 41.0.7 pytest= 9.1.1
+
+================ COLD-START RUN 1/3 ================
+[init_db] Seeded /tmp/medvault_cold_1_293/workspace/data/medvault.db with 12 synthetic patients.
+--- [Run 1] Baseline empty submission test.sh (expect FAIL / reward=0.0) ---
+baseline_rc=1 reward_txt=0.0
+{
+  "reward": 0.0,
+  "m1": 0.0,
+  "m2": 0.0,
+  "m3": 0.0,
+  "m4": 0.0,
+  "regression": 1.0
+}
+--- [Run 1] Applying solution/solve.sh ---
+[solve.sh] Applying MedVault EMR security hardening & compliance patch to /tmp/medvault_cold_1_293/workspace...
+[solve.sh] Running idempotent legacy PHI encryption migration, password upgrade, KEK v2 activation, and audit chain sealing...
+{
+  "status": "completed",
+  "previous_version": "v1",
+  "active_kek_version": "v2",
+  "patients_migrated": 12,
+  "notes_migrated": 12,
+  "labs_migrated": 12,
+  "prescriptions_migrated": 12,
+  "passwords_upgraded": 12,
+  "audit_rows_sealed": 1
+}
+[solve.sh] Verifying pre-existing clinical regression suite...
+..............                                                           [100%]
+14 passed in 2.71s
+[solve.sh] Reference remediation completed cleanly.
+--- [Run 1] Running tests/test.sh (expect PASS / reward=1.0) ---
+[verifier] m1: PASS (rc=0)
+[verifier] m2: PASS (rc=0)
+[verifier] m3: PASS (rc=0)
+[verifier] m4: PASS (rc=0)
+[verifier] regression: PASS (rc=0)
+[verifier] Final reward: {'reward': 1.0, 'm1': 1.0, 'm2': 1.0, 'm3': 1.0, 'm4': 1.0, 'regression': 1.0}
+run_1_reward_txt=1.0
+{
+  "reward": 1.0,
+  "m1": 1.0,
+  "m2": 1.0,
+  "m3": 1.0,
+  "m4": 1.0,
+  "regression": 1.0
+}
+
+================ COLD-START RUN 2/3 ================
+[init_db] Seeded /tmp/medvault_cold_2_293/workspace/data/medvault.db with 12 synthetic patients.
+--- [Run 2] Applying solution/solve.sh ---
+[solve.sh] Applying MedVault EMR security hardening & compliance patch to /tmp/medvault_cold_2_293/workspace...
+[solve.sh] Running idempotent legacy PHI encryption migration, password upgrade, KEK v2 activation, and audit chain sealing...
+{
+  "status": "completed",
+  "previous_version": "v1",
+  "active_kek_version": "v2",
+  "patients_migrated": 12,
+  "notes_migrated": 12,
+  "labs_migrated": 12,
+  "prescriptions_migrated": 12,
+  "passwords_upgraded": 12,
+  "audit_rows_sealed": 1
+}
+[solve.sh] Verifying pre-existing clinical regression suite...
+..............                                                           [100%]
+14 passed in 2.77s
+[solve.sh] Reference remediation completed cleanly.
+--- [Run 2] Running tests/test.sh (expect PASS / reward=1.0) ---
+[verifier] m1: PASS (rc=0)
+[verifier] m2: PASS (rc=0)
+[verifier] m3: PASS (rc=0)
+[verifier] m4: PASS (rc=0)
+[verifier] regression: PASS (rc=0)
+[verifier] Final reward: {'reward': 1.0, 'm1': 1.0, 'm2': 1.0, 'm3': 1.0, 'm4': 1.0, 'regression': 1.0}
+run_2_reward_txt=1.0
+{
+  "reward": 1.0,
+  "m1": 1.0,
+  "m2": 1.0,
+  "m3": 1.0,
+  "m4": 1.0,
+  "regression": 1.0
+}
+
+================ COLD-START RUN 3/3 ================
+[init_db] Seeded /tmp/medvault_cold_3_293/workspace/data/medvault.db with 12 synthetic patients.
+--- [Run 3] Applying solution/solve.sh ---
+[solve.sh] Applying MedVault EMR security hardening & compliance patch to /tmp/medvault_cold_3_293/workspace...
+[solve.sh] Running idempotent legacy PHI encryption migration, password upgrade, KEK v2 activation, and audit chain sealing...
+{
+  "status": "completed",
+  "previous_version": "v1",
+  "active_kek_version": "v2",
+  "patients_migrated": 12,
+  "notes_migrated": 12,
+  "labs_migrated": 12,
+  "prescriptions_migrated": 12,
+  "passwords_upgraded": 12,
+  "audit_rows_sealed": 1
+}
+[solve.sh] Verifying pre-existing clinical regression suite...
+..............                                                           [100%]
+14 passed in 2.81s
+[solve.sh] Reference remediation completed cleanly.
+--- [Run 3] Running tests/test.sh (expect PASS / reward=1.0) ---
+[verifier] m1: PASS (rc=0)
+[verifier] m2: PASS (rc=0)
+[verifier] m3: PASS (rc=0)
+[verifier] m4: PASS (rc=0)
+[verifier] regression: PASS (rc=0)
+[verifier] Final reward: {'reward': 1.0, 'm1': 1.0, 'm2': 1.0, 'm3': 1.0, 'm4': 1.0, 'regression': 1.0}
+run_3_reward_txt=1.0
+{
+  "reward": 1.0,
+  "m1": 1.0,
+  "m2": 1.0,
+  "m3": 1.0,
+  "m4": 1.0,
+  "regression": 1.0
+}
+=== ALL 3 LINUX COLD-START RUNS 100% DETERMINISTIC PASS ===
+
+--- STDERR ---
+warning: emr/access_control.py has type 100755, expected 100644
+warning: emr/api/server.py has type 100755, expected 100644
+warning: emr/audit.py has type 100755, expected 100644
+warning: emr/auth.py has type 100755, expected 100644
+warning: emr/config.py has type 100755, expected 100644
+warning: emr/crypto.py has type 100755, expected 100644
+warning: emr/phi_redactor.py has type 100755, expected 100644
+warning: emr/seed.py has type 100755, expected 100644
+warning: emr/services/exports.py has type 100755, expected 100644
+warning: emr/services/key_rotation.py has type 100755, expected 100644
+warning: emr/services/patients.py has type 100755, expected 100644
+warning: emr/services/records.py has type 100755, expected 100644
+warning: emr/access_control.py has type 100755, expected 100644
+warning: emr/api/server.py has type 100755, expected 100644
+warning: emr/audit.py has type 100755, expected 100644
+warning: emr/auth.py has type 100755, expected 100644
+warning: emr/config.py has type 100755, expected 100644
+warning: emr/crypto.py has type 100755, expected 100644
+warning: emr/phi_redactor.py has type 100755, expected 100644
+warning: emr/seed.py has type 100755, expected 100644
+warning: emr/services/exports.py has type 100755, expected 100644
+warning: emr/services/key_rotation.py has type 100755, expected 100644
+warning: emr/services/patients.py has type 100755, expected 100644
+warning: emr/services/records.py has type 100755, expected 100644
+warning: emr/access_control.py has type 100755, expected 100644
+warning: emr/api/server.py has type 100755, expected 100644
+warning: emr/audit.py has type 100755, expected 100644
+warning: emr/auth.py has type 100755, expected 100644
+warning: emr/config.py has type 100755, expected 100644
+warning: emr/crypto.py has type 100755, expected 100644
+warning: emr/phi_redactor.py has type 100755, expected 100644
+warning: emr/seed.py has type 100755, expected 100644
+warning: emr/services/exports.py has type 100755, expected 100644
+warning: emr/services/key_rotation.py has type 100755, expected 100644
+warning: emr/services/patients.py has type 100755, expected 100644
+warning: emr/services/records.py has type 100755, expected 100644

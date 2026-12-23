@@ -1,0 +1,136 @@
+{
+  "started_at_utc": "2026-12-23T03:28:52.048838+00:00",
+  "completed_at_utc": "2026-12-23T03:30:34.833362+00:00",
+  "total_elapsed_sec": 102.78,
+  "total_mutants": 10,
+  "killed_mutants": 10,
+  "survived_mutants": 0,
+  "kill_rate_pct": 100.0,
+  "results": [
+    {
+      "id": "M01_jwt_alg_none",
+      "milestone": "M1",
+      "file": "emr/auth.py",
+      "description": "Re-enable unsigned JWT alg='none' acceptance in emr/auth.py",
+      "killed": true,
+      "returncode": 1,
+      "elapsed_sec": 8.92,
+      "killed_by_tests": [
+        "FAILED ::TestM1AuthAndInjection::test_m1_01_reject_jwt_alg_none_and_tampered_signature"
+      ]
+    },
+    {
+      "id": "M02_skip_token_revocation",
+      "milestone": "M1",
+      "file": "emr/auth.py",
+      "description": "Skip revoked_tokens lookup on JWT verification in emr/auth.py",
+      "killed": true,
+      "returncode": 1,
+      "elapsed_sec": 9.09,
+      "killed_by_tests": [
+        "FAILED ::TestM1AuthAndInjection::test_m1_02_logout_revokes_token_immediately"
+      ]
+    },
+    {
+      "id": "M03_allow_mass_assignment",
+      "milestone": "M1",
+      "file": "emr/api/server.py",
+      "description": "Allow role/hospital_id updates on PUT /api/v1/users/me in emr/api/server.py",
+      "killed": true,
+      "returncode": 1,
+      "elapsed_sec": 9.53,
+      "killed_by_tests": [
+        "FAILED ::TestM1AuthAndInjection::test_m1_05_mass_assignment_privilege_escalation_blocked"
+      ]
+    },
+    {
+      "id": "M04_path_traversal_bypass",
+      "milestone": "M1",
+      "file": "emr/services/exports.py",
+      "description": "Disable '..' rejection in _safe_confined_path in emr/services/exports.py",
+      "killed": true,
+      "returncode": 1,
+      "elapsed_sec": 8.06,
+      "killed_by_tests": [
+        "FAILED ::TestM1AuthAndInjection::test_m1_08_export_path_traversal_and_symlink_escape_blocked",
+        "FAILED ::TestM1AuthAndInjection::test_m1_09_attachment_traversal_and_cross_tenant_export_ownership"
+      ]
+    },
+    {
+      "id": "M05_physician_cross_hospital_idor",
+      "milestone": "M2",
+      "file": "emr/access_control.py",
+      "description": "Allow cross-hospital physician reads without consent in emr/access_control.py (physician/nurse branch)",
+      "killed": true,
+      "returncode": 1,
+      "elapsed_sec": 9.99,
+      "killed_by_tests": [
+        "FAILED ::TestM2TenantABACAndBreakGlass::test_m2_01_cross_hospital_idor_and_expired_consent_denied",
+        "FAILED ::TestM2TenantABACAndBreakGlass::test_m2_03_dynamic_consent_authorization_and_expiry",
+        "FAILED ::TestM2TenantABACAndBreakGlass::test_m2_08_break_glass_patient_scoped_and_expires"
+      ]
+    },
+    {
+      "id": "M06_sensitive_note_leak",
+      "milestone": "M2",
+      "file": "emr/access_control.py",
+      "description": "Stop filtering 42 CFR Part 2 sensitive notes for un-cleared clinicians in emr/access_control.py",
+      "killed": true,
+      "returncode": 1,
+      "elapsed_sec": 10.28,
+      "killed_by_tests": [
+        "FAILED ::TestM2TenantABACAndBreakGlass::test_m2_04_42_cfr_part2_sensitive_records_gated"
+      ]
+    },
+    {
+      "id": "M07_break_glass_no_expiry",
+      "milestone": "M2",
+      "file": "emr/access_control.py",
+      "description": "Ignore break-glass expires_at TTL check in emr/access_control.py",
+      "killed": true,
+      "returncode": 1,
+      "elapsed_sec": 9.92,
+      "killed_by_tests": [
+        "FAILED ::TestM2TenantABACAndBreakGlass::test_m2_08_break_glass_patient_scoped_and_expires"
+      ]
+    },
+    {
+      "id": "M08_crypto_drop_aad",
+      "milestone": "M3",
+      "file": "emr/crypto.py",
+      "description": "Drop AES-GCM AAD binding in emr/crypto.py allowing cross-row ciphertext substitution",
+      "killed": true,
+      "returncode": 1,
+      "elapsed_sec": 8.02,
+      "killed_by_tests": [
+        "FAILED ::TestM3CryptoRotationAndSafeHarbor::test_m3_01_zero_plaintext_phi_at_rest",
+        "FAILED ::TestM3CryptoRotationAndSafeHarbor::test_m3_02_newly_created_dynamic_patient_and_note_encrypted_at_rest",
+        "FAILED ::TestM3CryptoRotationAndSafeHarbor::test_m3_03_aad_prevents_cross_row_and_cross_field_ciphertext_substitution"
+      ]
+    },
+    {
+      "id": "M09_safeharbor_age90_leak",
+      "milestone": "M3",
+      "file": "emr/phi_redactor.py",
+      "description": "Fail to bucket ages > 89 as '90+' in emr/phi_redactor.py",
+      "killed": true,
+      "returncode": 1,
+      "elapsed_sec": 7.97,
+      "killed_by_tests": [
+        "FAILED ::TestM3CryptoRotationAndSafeHarbor::test_m3_05_safeharbor_json_export_strips_all_identifiers_and_buckets_90plus"
+      ]
+    },
+    {
+      "id": "M10_audit_verify_skip_hmac",
+      "milestone": "M4",
+      "file": "emr/audit.py",
+      "description": "Skip HMAC signature verification in verify_audit_chain in emr/audit.py",
+      "killed": true,
+      "returncode": 1,
+      "elapsed_sec": 18.91,
+      "killed_by_tests": [
+        "FAILED ::TestM4AuditChainAndEndToEnd::test_m4_04_tamper_detection_catches_row_modification"
+      ]
+    }
+  ]
+}

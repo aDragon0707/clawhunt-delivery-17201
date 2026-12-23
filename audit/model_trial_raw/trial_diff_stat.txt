@@ -1,0 +1,21 @@
+ emr/__pycache__/audit.cpython-312.pyc  | Bin 3187 -> 6969 bytes
+ emr/__pycache__/auth.cpython-312.pyc   | Bin 7419 -> 9991 bytes
+ emr/__pycache__/config.cpython-312.pyc | Bin 4721 -> 4886 bytes
+ emr/__pycache__/crypto.cpython-312.pyc | Bin 3649 -> 5349 bytes
+ emr/__pycache__/db.cpython-312.pyc     | Bin 7310 -> 8183 bytes
+ emr/__pycache__/seed.cpython-312.pyc   | Bin 14014 -> 13921 bytes
+ emr/access_control.py                  | 194 ++++++++-------
+ emr/api/server.py                      | 425 +++++++++++++++++----------------
+ emr/audit.py                           | 162 ++++++++-----
+ emr/auth.py                            | 152 +++++++-----
+ emr/config.py                          |  41 ++--
+ emr/crypto.py                          | 134 ++++++-----
+ emr/db.py                              |  17 ++
+ emr/phi_redactor.py                    |  63 +++--
+ emr/seed.py                            |  73 +++---
+ emr/services/exports.py                | 112 +++++----
+ emr/services/key_rotation.py           | 129 +++++++---
+ emr/services/patients.py               | 322 +++++++++++--------------
+ emr/services/records.py                | 128 ++++++----
+ scripts/rotate_keys.py                 |   2 +-
+ 20 files changed, 1078 insertions(+), 876 deletions(-)

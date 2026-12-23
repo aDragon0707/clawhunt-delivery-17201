@@ -1,0 +1,29 @@
+item,type,version,source,license_spdx,ai_training_eval_adaptation_allowed,notes
+LICENSE,original_license,1.0.0,Authored for Order #17201,Apache-2.0,yes,Apache-2.0 license with explicit AI training/eval/adaptation grant
+harbor_b4_17201/task.toml,original_config,1.0.0,Authored for Order #17201,Apache-2.0,yes,Harbor schema_version 1.4 task config (network_mode=no-network)
+harbor_b4_17201/instruction.md,original_spec,1.0.0,Authored for Order #17201,Apache-2.0,yes,Ultra-long-horizon security & HIPAA remediation prompt with RFC-4122 canary GUID
+harbor_b4_17201/environment/Dockerfile,original_env,1.0.0,Authored for Order #17201,Apache-2.0,yes,Online image build -> offline runtime container (python:3.12.9-slim-bookworm)
+harbor_b4_17201/environment/workspace/emr/*,original_code,1.0.0,Authored for Order #17201,Apache-2.0,yes,16 Python files under emr/ (~1767 baseline LOC; 13 core modules + 3 __init__.py)
+harbor_b4_17201/environment/workspace/scripts/*,original_code,1.0.0,Authored for Order #17201,Apache-2.0,yes,init_db.py run_server.py and rotate_keys.py CLI tools
+harbor_b4_17201/environment/workspace/tests/test_clinical_baseline.py,original_test,1.0.0,Authored for Order #17201,Apache-2.0,yes,14 pre-existing clinical regression tests (anti-tamper SHA-256 verified by grader)
+harbor_b4_17201/solution/solve.sh,original_solution,1.0.0,Authored for Order #17201,Apache-2.0,yes,Harbor oracle remediation script (Unix LF)
+harbor_b4_17201/solution/reference.patch,original_solution,1.0.0,Authored for Order #17201,Apache-2.0,yes,Clean minimal unified diff fixing all 10 coupled security/compliance defects
+harbor_b4_17201/tests/test.sh,original_verifier,1.0.0,Authored for Order #17201,Apache-2.0,yes,Harbor verifier writing /logs/verifier/reward.txt and reward.json (m1/m2/m3/m4/regression)
+harbor_b4_17201/tests/test_grader.py,original_verifier,1.0.0,Authored for Order #17201,Apache-2.0,yes,35 process-isolated black-box dynamic security/compliance tests across M1-M4
+harbor_b4_17201/tests/test_clinical_regression_verifier.py,original_verifier,1.0.0,Authored for Order #17201,Apache-2.0,yes,Immutable verifier-side copy of 14 clinical regression tests running via HTTP subprocess
+harbor_b4_17201/tests/test_mutations.py,original_verifier,1.0.0,Authored for Order #17201,Apache-2.0,yes,10-mutant targeted mutation testing harness requiring strict rc==1 assertion kills
+harbor_b4_17201/milestones/*,original_artifact,1.0.0,Authored for Order #17201,Apache-2.0,yes,M1-M4 milestones.json dependency_graph.mmd check_m1..m4.py and telemetry_log.json
+harbor_b4_17201/audit/*,original_artifact,1.0.0,Authored for Order #17201,Apache-2.0,yes,mutation_report.json model_trial_report.md anti_cheat_audit.md gpt_review_report.md cold_start_repro_logs.txt
+python:3.12.9-slim-bookworm,container_base,3.12.9,Docker Hub Official Python Image,PSF-2.0,yes,Unmodified base container image
+cryptography,pip_direct,44.0.2,https://pypi.org/project/cryptography/44.0.2/,Apache-2.0 OR BSD-3-Clause,yes,AES-256-GCM authenticated encryption primitives
+cffi,pip_transitive,resolved-by-cryptography,https://pypi.org/project/cffi/,MIT,yes,Transitive dependency of cryptography
+pycparser,pip_transitive,resolved-by-cffi,https://pypi.org/project/pycparser/,BSD-3-Clause,yes,Transitive dependency of cffi
+pytest,pip_direct,8.3.5,https://pypi.org/project/pytest/8.3.5/,MIT,yes,Automated test runner
+iniconfig,pip_transitive,resolved-by-pytest,https://pypi.org/project/iniconfig/,MIT,yes,Transitive dependency of pytest
+packaging,pip_transitive,resolved-by-pytest,https://pypi.org/project/packaging/,Apache-2.0 OR BSD-2-Clause,yes,Transitive dependency of pytest
+pluggy,pip_transitive,resolved-by-pytest,https://pypi.org/project/pluggy/,MIT,yes,Transitive dependency of pytest
+sqlite3,stdlib_and_apt,bundled,https://www.sqlite.org/,blessing,yes,Embedded SQL database and CLI
+bash,apt_runtime,bookworm-slim,Debian Bookworm,GPL-3.0-or-later,yes,Unmodified POSIX shell runtime for solve.sh and test.sh
+git,apt_runtime,bookworm-slim,Debian Bookworm,GPL-2.0-only,yes,Unmodified patch application utility
+patch,apt_runtime,bookworm-slim,Debian Bookworm,GPL-3.0-or-later,yes,Unmodified fallback unified diff utility
+ca-certificates,apt_runtime,bookworm-slim,Debian Bookworm,MPL-2.0,yes,Unmodified standard root certificates

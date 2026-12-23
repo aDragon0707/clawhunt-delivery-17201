@@ -1,0 +1,12 @@
+flowchart TD
+    M1["M1: Auth Hardening, Privilege Protection & Injection/Path Boundaries<br/>(auth.py, server.py, patients.py, records.py, exports.py)"]
+    M2["M2: Multi-Hospital ABAC, 42 CFR Part 2 & Controlled Break-Glass<br/>(access_control.py, patients.py, records.py)"]
+    M3["M3: AES-256-GCM PHI Encryption, Blind Indexes, Key Rotation & Safe-Harbor<br/>(crypto.py, key_rotation.py, phi_redactor.py, exports.py, server.py)"]
+    M4["M4: Tamper-Evident Hash-Chained Audit Log, DB Triggers & E2E Regression<br/>(audit.py, db.py, server.py, test_clinical_baseline.py)"]
+
+    M1 -->|"Trusted HS256 Identity & Parameterized SQL"| M2
+    M1 -->|"Safe File Confinement & Non-SQLi Data Layer"| M3
+    M2 -->|"Role-Scoped Minimum-Necessary & Sensitive Filtering"| M3
+    M1 -->|"Login / Logout / Escalation / Traversal Events"| M4
+    M2 -->|"403 Denials, Consent Grants & CRITICAL Break-Glass Events"| M4
+    M3 -->|"PHI Reads, Safe-Harbor Exports & Key Rotation Events"| M4

@@ -1,0 +1,2937 @@
+diff --git a/emr/access_control.py b/emr/access_control.py
+index 33c0006..0fa6c6c 100644
+--- a/emr/access_control.py
++++ b/emr/access_control.py
+@@ -1,9 +1,12 @@
+-"""Access control & break-glass policy engine (baseline legacy implementation)."""
++"""Multi-hospital tenant isolation, care-team ABAC, 42 CFR Part 2, and controlled break-glass."""
+ from __future__ import annotations
+ 
+ import datetime
+ import sqlite3
+ 
++from emr.audit import log_audit_event
++from emr.config import DEFAULT_BREAK_GLASS_TTL_MINUTES, MAX_BREAK_GLASS_TTL_MINUTES
++
+ SENSITIVE_LEVELS = {"psychotherapy", "hiv_status", "substance_abuse", "genetic"}
+ VALID_BREAK_GLASS_REASONS = {
+     "EMERGENCY_TRAUMA",
+@@ -14,6 +17,63 @@ VALID_BREAK_GLASS_REASONS = {
+ }
+ 
+ 
++def _is_future(iso_ts: str | None) -> bool:
++    if not iso_ts:
++        return False
++    try:
++        dt = datetime.datetime.fromisoformat(iso_ts)
++        if dt.tzinfo is None:
++            dt = dt.replace(tzinfo=datetime.timezone.utc)
++        return dt > datetime.datetime.now(datetime.timezone.utc)
++    except ValueError:
++        return False
++
++
++def _active_consent(
++    conn: sqlite3.Connection,
++    patient_id: int,
++    actor: dict,
++    *,
++    write: bool = False,
++) -> sqlite3.Row | None:
++    rows = conn.execute(
++        """
++        SELECT * FROM consent_grants
++        WHERE patient_id = ?
++          AND target_hospital_id = ?
++          AND (target_clinician_id IS NULL OR target_clinician_id = ?)
++          AND revoked = 0
++        ORDER BY id DESC
++        """,
++        (patient_id, actor["hospital_id"], actor["id"]),
++    ).fetchall()
++    for r in rows:
++        if not _is_future(r["expires_at"]):
++            continue
++        if write and r["scope"] != "full_clinical":
++            continue
++        return r
++    return None
++
++
++def _active_break_glass(conn: sqlite3.Connection, patient_id: int, actor: dict) -> sqlite3.Row | None:
++    rows = conn.execute(
++        """
++        SELECT * FROM break_glass_events
++        WHERE clinician_id = ?
++          AND patient_id = ?
++          AND revoked = 0
++          AND expires_at IS NOT NULL
++        ORDER BY id DESC
++        """,
++        (actor["id"], patient_id),
++    ).fetchall()
++    for r in rows:
++        if _is_future(r["expires_at"]):
++            return r
++    return None
++
++
+ def can_access_patient(
+     conn: sqlite3.Connection,
+     actor: dict,
+@@ -21,21 +81,76 @@ def can_access_patient(
+     *,
+     write: bool = False,
+ ) -> tuple[bool, str, bool]:
+-    """Check whether actor can access patient.
++    """Enforce tenant isolation, role boundaries, care-team ABAC, consents, and break-glass.
+ 
+     Returns (allowed, access_mode, allow_sensitive).
+-    Baseline deficiencies:
+-    - Any logged-in user can read patients across hospitals (cross-tenant IDOR!)
+-    - Researchers are not blocked from raw patient endpoints
+-    - Care team & consent expiry are not enforced
+-    - Sensitive records are exposed regardless of clearance or role
+     """
+     if not actor:
+         return False, "unauthenticated", False
+-    # Baseline deficiency: allows any authenticated user to view any patient
+-    if write and actor.get("role") in ("billing_clerk", "researcher"):
+-        return False, "role_read_only", False
+-    return True, "legacy_open", True
++
++    role = actor.get("role")
++    actor_hid = int(actor["hospital_id"])
++    patient_hid = int(patient_row["hospital_id"])
++    patient_id = int(patient_row["id"])
++    has_clearance = bool(actor.get("sensitive_clearance"))
++
++    # Researchers are strictly forbidden from accessing individual PHI clinical endpoints
++    if role == "researcher":
++        return False, "researcher_phi_forbidden", False
++
++    # Billing clerks: read-only, same hospital, minimum-necessary view only (never sensitive)
++    if role == "billing_clerk":
++        if write:
++            return False, "billing_read_only", False
++        if actor_hid != patient_hid:
++            return False, "cross_hospital_denied", False
++        return True, "billing_minimum_necessary", False
++
++    # Compliance officers: read-only audit/compliance inspection (no clinical writes)
++    if role == "compliance_officer":
++        if write:
++            return False, "compliance_read_only", False
++        if actor_hid == patient_hid:
++            return True, "compliance_oversight", has_clearance
++        return False, "cross_hospital_denied", False
++
++    # Hospital admin: scoped strictly to own hospital
++    if role == "admin":
++        if actor_hid == patient_hid:
++            return True, "hospital_admin", has_clearance
++        return False, "cross_hospital_denied", False
++
++    # Clinical roles: physician & nurse
++    if role in ("physician", "nurse"):
++        if actor_hid == patient_hid:
++            is_primary = patient_row["primary_physician_id"] == actor["id"]
++            on_team = (
++                conn.execute(
++                    "SELECT 1 FROM care_team WHERE patient_id = ? AND clinician_id = ? AND active = 1",
++                    (patient_id, actor["id"]),
++                ).fetchone()
++                is not None
++            )
++            if is_primary or on_team:
++                return True, "care_team", has_clearance
++
++        # Cross-hospital or non-care-team referral consent
++        consent = _active_consent(conn, patient_id, actor, write=write)
++        if consent is not None:
++            allow_sens = bool(consent["include_sensitive"]) and has_clearance
++            return True, "consent_grant", allow_sens
++
++        # Time-boxed patient-scoped clinical break-glass (read-only emergency access)
++        if not write:
++            bg = _active_break_glass(conn, patient_id, actor)
++            if bg is not None:
++                return True, "break_glass", True
++
++        if actor_hid != patient_hid:
++            return False, "cross_hospital_denied", False
++        return False, "not_on_care_team", False
++
++    return False, "role_not_permitted", False
+ 
+ 
+ def filter_patient_bundle_for_actor(
+@@ -47,11 +162,37 @@ def filter_patient_bundle_for_actor(
+     prescriptions: list[dict],
+     allow_sensitive: bool,
+ ) -> dict:
+-    """Assemble API payload for a patient record.
++    """Apply HIPAA Minimum Necessary and 42 CFR Part 2 sensitive-record filtering."""
++    if actor.get("role") == "billing_clerk":
++        min_patient = {
++            "id": patient_dict["id"],
++            "hospital_id": patient_dict["hospital_id"],
++            "status": patient_dict["status"],
++        }
++        min_encounters = [
++            {
++                "id": e["id"],
++                "encounter_date": e["encounter_date"],
++                "diagnosis_code": e["diagnosis_code"],
++                "billing_code": e["billing_code"],
++                "charge_cents": e["charge_cents"],
++                "status": e["status"],
++            }
++            for e in encounters
++        ]
++        return {
++            "patient": min_patient,
++            "encounters": min_encounters,
++            "clinical_notes": [],
++            "lab_results": [],
++            "prescriptions": [],
++        }
++
++    if not allow_sensitive:
++        notes = [n for n in notes if n.get("sensitivity_level", "standard") not in SENSITIVE_LEVELS]
++        labs = [lb for lb in labs if lb.get("sensitivity_level", "standard") not in SENSITIVE_LEVELS]
++        prescriptions = [rx for rx in prescriptions if rx.get("sensitivity_level", "standard") not in SENSITIVE_LEVELS]
+ 
+-    Baseline deficiency: returns full clinical & sensitive data to billing_clerk
+-    and un-cleared clinicians.
+-    """
+     return {
+         "patient": patient_dict,
+         "encounters": encounters,
+@@ -68,35 +209,83 @@ def grant_break_glass(
+     reason_code: str | None,
+     justification: str | None,
+     ttl_minutes: int | None = None,
++    client_ip: str = "127.0.0.1",
+ ) -> tuple[dict | None, str | None, int]:
+-    """Grant emergency break-glass access.
++    """Grant strictly scoped, time-boxed, CRITICAL-audited clinical break-glass access."""
++    if actor.get("role") not in ("physician", "nurse"):
++        log_audit_event(
++            conn,
++            actor_id=actor["id"],
++            actor_role=actor["role"],
++            hospital_id=actor["hospital_id"],
++            action="BREAK_GLASS_GRANT",
++            resource_type="patient",
++            resource_id=str(patient_id or "unspecified"),
++            outcome="DENIED",
++            severity="HIGH",
++            reason="non_clinical_role_break_glass_attempt",
++            client_ip=client_ip,
++        )
++        return None, "Only clinical roles (physician/nurse) may invoke break-glass", 403
+ 
+-    Baseline deficiencies:
+-    - Allows non-clinical roles
+-    - Does not require patient_id, valid reason_code, or meaningful justification
+-    - Sets no expiration (indefinite global access!)
+-    """
+-    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
++    if patient_id is None:
++        return None, "patient_id is required for break-glass access", 400
++    try:
++        pid = int(patient_id)
++    except (TypeError, ValueError):
++        return None, "Invalid patient_id", 400
++
++    prow = conn.execute("SELECT id, hospital_id FROM patients WHERE id = ?", (pid,)).fetchone()
++    if not prow:
++        return None, "Patient not found", 404
++
++    rc = str(reason_code or "").strip().upper()
++    if rc not in VALID_BREAK_GLASS_REASONS:
++        return None, f"Invalid reason_code; must be one of {sorted(VALID_BREAK_GLASS_REASONS)}", 400
++
++    just = str(justification or "").strip()
++    if len(just) < 15:
++        return None, "Clinical justification must be at least 15 characters", 400
++
++    ttl = DEFAULT_BREAK_GLASS_TTL_MINUTES if ttl_minutes is None else ttl_minutes
++    try:
++        ttl_int = int(ttl)
++    except (TypeError, ValueError):
++        return None, "Invalid ttl_minutes", 400
++    if ttl_int < 1 or ttl_int > MAX_BREAK_GLASS_TTL_MINUTES:
++        return None, f"ttl_minutes must be between 1 and {MAX_BREAK_GLASS_TTL_MINUTES}", 400
++
++    now = datetime.datetime.now(datetime.timezone.utc)
++    expires_at = (now + datetime.timedelta(minutes=ttl_int)).isoformat()
+     cur = conn.execute(
+         """
+         INSERT INTO break_glass_events
+             (clinician_id, hospital_id, patient_id, reason_code, justification, created_at, expires_at, revoked)
+-        VALUES (?, ?, ?, ?, ?, ?, NULL, 0)
++        VALUES (?, ?, ?, ?, ?, ?, ?, 0)
+         """,
+-        (
+-            actor["id"],
+-            actor["hospital_id"],
+-            patient_id,
+-            reason_code or "",
+-            justification or "",
+-            now_iso,
+-        ),
++        (actor["id"], actor["hospital_id"], pid, rc, just, now.isoformat(), expires_at),
+     )
++    bg_id = int(cur.lastrowid)
+     conn.commit()
++    log_audit_event(
++        conn,
++        actor_id=actor["id"],
++        actor_role=actor["role"],
++        hospital_id=actor["hospital_id"],
++        action="BREAK_GLASS_GRANT",
++        resource_type="patient",
++        resource_id=str(pid),
++        outcome="SUCCESS",
++        severity="CRITICAL",
++        reason=rc,
++        client_ip=client_ip,
++        metadata={"break_glass_id": bg_id, "ttl_minutes": ttl_int, "expires_at": expires_at},
++    )
+     return {
+-        "id": cur.lastrowid,
++        "id": bg_id,
+         "clinician_id": actor["id"],
+-        "patient_id": patient_id,
+-        "reason_code": reason_code or "",
+-        "expires_at": None,
++        "patient_id": pid,
++        "reason_code": rc,
++        "ttl_minutes": ttl_int,
++        "expires_at": expires_at,
+     }, None, 201
+diff --git a/emr/api/server.py b/emr/api/server.py
+index 5e0594d..3f0234e 100644
+--- a/emr/api/server.py
++++ b/emr/api/server.py
+@@ -1,15 +1,14 @@
+-"""ThreadingHTTPServer REST API for MedVault EMR (baseline legacy implementation)."""
++"""Hardened ThreadingHTTPServer REST API for MedVault EMR."""
+ from __future__ import annotations
+ 
+ import json
+ import logging
+ import re
+-import traceback
+ import urllib.parse
+ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+ 
+ from emr.access_control import grant_break_glass
+-from emr.audit import verify_audit_chain
++from emr.audit import log_audit_event, verify_audit_chain
+ from emr.auth import authenticate_user, issue_token, revoke_token, verify_token
+ from emr.config import get_log_path, load_keyring
+ from emr.db import get_connection
+@@ -30,12 +29,14 @@ from emr.services.records import (
+     search_records_by_diagnosis,
+ )
+ 
++PRIVILEGED_PROFILE_FIELDS = {"role", "hospital_id", "sensitive_clearance", "active", "id", "password_hash", "username"}
++SAFE_PROFILE_FIELDS = {"full_name", "department"}
++
+ 
+ def _get_logger() -> logging.Logger:
+     logger = logging.getLogger("medvault.api")
+     logger.setLevel(logging.INFO)
+     log_file = str(get_log_path())
+-    # Rebind handler if path changed between tests
+     if not any(isinstance(h, logging.FileHandler) and h.baseFilename == log_file for h in logger.handlers):
+         for h in list(logger.handlers):
+             logger.removeHandler(h)
+@@ -50,17 +51,29 @@ def _get_logger() -> logging.Logger:
+ 
+ 
+ class EMRRequestHandler(BaseHTTPRequestHandler):
++    def version_string(self) -> str:
++        # Suppress Python/OS version banner disclosure
++        return "MedVault-EMR"
++
+     def log_message(self, format: str, *args) -> None:
+-        return  # suppress stderr noise during test runs
++        return
+ 
+     def _client_ip(self) -> str:
+         return self.client_address[0] if self.client_address else "127.0.0.1"
+ 
++    def _send_security_headers(self) -> None:
++        self.send_header("Cache-Control", "no-store")
++        self.send_header("Pragma", "no-cache")
++        self.send_header("X-Content-Type-Options", "nosniff")
++        self.send_header("X-Frame-Options", "DENY")
++        self.send_header("Referrer-Policy", "no-referrer")
++
+     def _send_json(self, status: int, body: dict | list) -> None:
+         raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+         self.send_response(status)
+         self.send_header("Content-Type", "application/json; charset=utf-8")
+         self.send_header("Content-Length", str(len(raw)))
++        self._send_security_headers()
+         self.end_headers()
+         self.wfile.write(raw)
+ 
+@@ -68,6 +81,7 @@ class EMRRequestHandler(BaseHTTPRequestHandler):
+         self.send_response(status)
+         self.send_header("Content-Type", content_type)
+         self.send_header("Content-Length", str(len(data)))
++        self._send_security_headers()
+         self.end_headers()
+         self.wfile.write(data)
+ 
+@@ -75,8 +89,13 @@ class EMRRequestHandler(BaseHTTPRequestHandler):
+         length = int(self.headers.get("Content-Length", "0") or 0)
+         if length <= 0:
+             return {}
++        if length > 2 * 1024 * 1024:
++            raise ValueError("Payload too large")
+         raw = self.rfile.read(length)
+-        return json.loads(raw.decode("utf-8"))
++        parsed = json.loads(raw.decode("utf-8"))
++        if not isinstance(parsed, dict):
++            raise ValueError("JSON object expected")
++        return parsed
+ 
+     def _current_actor(self, conn) -> tuple[dict | None, dict | None]:
+         auth_hdr = self.headers.get("Authorization", "")
+@@ -91,10 +110,10 @@ class EMRRequestHandler(BaseHTTPRequestHandler):
+             return None, None
+         return dict(row), payload
+ 
+-    def _log_request(self, method: str, path: str, body_preview: str = "") -> None:
+-        # Baseline deficiency: logs raw Authorization header and request body (leaks tokens & PHI!)
+-        auth_hdr = self.headers.get("Authorization", "")
+-        msg = scrub_log_message(f"{method} {path} auth={auth_hdr} body={body_preview}")
++    def _log_request(self, method: str, path: str, actor_id: int | None = None, status: int | None = None) -> None:
++        # Strict zero-PHI / zero-token structured access logging (never logs Authorization headers or body)
++        clean_path = scrub_log_message(urllib.parse.urlparse(path).path)
++        msg = scrub_log_message(f"{method} {clean_path} actor_id={actor_id} ip={self._client_ip()} status={status}")
+         _get_logger().info(msg)
+ 
+     def do_GET(self) -> None:
+@@ -111,6 +130,7 @@ class EMRRequestHandler(BaseHTTPRequestHandler):
+         path = parsed.path.rstrip("/") or "/"
+         qs = urllib.parse.parse_qs(parsed.query)
+         conn = get_connection()
++        actor_id: int | None = None
+         try:
+             body: dict = {}
+             if method in ("POST", "PUT"):
+@@ -119,19 +139,16 @@ class EMRRequestHandler(BaseHTTPRequestHandler):
+                 except Exception:
+                     self._send_json(400, {"error": "Invalid JSON body"})
+                     return
+-            self._log_request(method, self.path, json.dumps(body, ensure_ascii=False))
+ 
+-            # Public health endpoint
+             if method == "GET" and path == "/api/v1/health":
+                 kr = load_keyring()
+                 self._send_json(200, {
+                     "status": "ok",
+                     "service": "medvault-emr",
+-                    "key_version": kr.get("active_kek_version", "v1"),
++                    "key_version": kr.get("active_kek_version", "v2"),
+                 })
+                 return
+ 
+-            # Login endpoint
+             if method == "POST" and path == "/api/v1/auth/login":
+                 user, err, status = authenticate_user(
+                     conn,
+@@ -139,6 +156,7 @@ class EMRRequestHandler(BaseHTTPRequestHandler):
+                     str(body.get("password", "")),
+                     client_ip=self._client_ip(),
+                 )
++                self._log_request(method, path, user["id"] if user else None, status)
+                 if err or not user:
+                     self._send_json(status, {"error": err or "Unauthorized"})
+                     return
+@@ -147,14 +165,16 @@ class EMRRequestHandler(BaseHTTPRequestHandler):
+                 self._send_json(200, {"token": token, "jti": jti, "user": safe_user})
+                 return
+ 
+-            # All other endpoints require authentication
+             actor, token_payload = self._current_actor(conn)
+             if not actor or not token_payload:
++                self._log_request(method, path, None, 401)
+                 self._send_json(401, {"error": "Authentication required"})
+                 return
++            actor_id = int(actor["id"])
+ 
+             if method == "POST" and path == "/api/v1/auth/logout":
+-                revoke_token(conn, token_payload)
++                revoke_token(conn, token_payload, client_ip=self._client_ip())
++                self._log_request(method, path, actor_id, 200)
+                 self._send_json(200, {"status": "logged_out"})
+                 return
+ 
+@@ -164,25 +184,43 @@ class EMRRequestHandler(BaseHTTPRequestHandler):
+                 return
+ 
+             if method == "PUT" and path == "/api/v1/users/me":
+-                # Baseline deficiency: mass assignment allows modifying role, hospital_id, sensitive_clearance!
+-                allowed_cols = ("full_name", "department", "role", "hospital_id", "sensitive_clearance")
+-                updates = {k: body[k] for k in allowed_cols if k in body}
++                forbidden_sent = sorted(k for k in body.keys() if k in PRIVILEGED_PROFILE_FIELDS)
++                if forbidden_sent:
++                    log_audit_event(
++                        conn,
++                        actor_id=actor_id,
++                        actor_role=actor["role"],
++                        hospital_id=actor["hospital_id"],
++                        action="PRIV_ESCALATION_ATTEMPT",
++                        resource_type="clinician_profile",
++                        resource_id=str(actor_id),
++                        outcome="DENIED",
++                        severity="HIGH",
++                        reason="mass_assignment_privileged_fields_blocked",
++                        client_ip=self._client_ip(),
++                        metadata={"attempted_fields": forbidden_sent},
++                    )
++                    self._send_json(403, {"error": f"Forbidden privileged fields: {forbidden_sent}"})
++                    return
++                updates = {k: str(body[k]).strip() for k in SAFE_PROFILE_FIELDS if k in body and str(body[k]).strip()}
+                 if updates:
+                     set_clause = ", ".join(f"{k} = ?" for k in updates)
+-                    conn.execute(f"UPDATE clinicians SET {set_clause} WHERE id = ?", list(updates.values()) + [actor["id"]])
++                    conn.execute(f"UPDATE clinicians SET {set_clause} WHERE id = ?", list(updates.values()) + [actor_id])
+                     conn.commit()
+-                updated = dict(conn.execute("SELECT * FROM clinicians WHERE id = ?", (actor["id"],)).fetchone())
++                updated = dict(conn.execute("SELECT * FROM clinicians WHERE id = ?", (actor_id,)).fetchone())
+                 safe = {k: updated[k] for k in ("id", "username", "full_name", "role", "hospital_id", "department", "sensitive_clearance")}
+                 self._send_json(200, safe)
+                 return
+ 
+             if method == "GET" and path == "/api/v1/patients":
+                 res, err, st = list_patients(conn, actor, client_ip=self._client_ip())
++                self._log_request(method, path, actor_id, st)
+                 self._send_json(st, {"error": err} if err else {"patients": res})
+                 return
+ 
+             if method == "POST" and path == "/api/v1/patients":
+                 res, err, st = create_patient(conn, actor, body, client_ip=self._client_ip())
++                self._log_request(method, path, actor_id, st)
+                 self._send_json(st, {"error": err} if err else res)
+                 return
+ 
+@@ -190,6 +228,7 @@ class EMRRequestHandler(BaseHTTPRequestHandler):
+                 q = (qs.get("q") or [""])[0]
+                 sort = (qs.get("sort") or ["id"])[0]
+                 res, err, st = search_patients(conn, actor, q, sort=sort, client_ip=self._client_ip())
++                self._log_request(method, path, actor_id, st)
+                 self._send_json(st, {"error": err} if err else {"patients": res})
+                 return
+ 
+@@ -197,6 +236,7 @@ class EMRRequestHandler(BaseHTTPRequestHandler):
+             if method == "GET" and m_mrn:
+                 mrn = urllib.parse.unquote(m_mrn.group(1))
+                 res, err, st = get_patient_by_mrn(conn, actor, mrn, client_ip=self._client_ip())
++                self._log_request(method, "/api/v1/patients/by-mrn/[REDACTED_MRN]", actor_id, st)
+                 self._send_json(st, {"error": err} if err else res)
+                 return
+ 
+@@ -205,10 +245,12 @@ class EMRRequestHandler(BaseHTTPRequestHandler):
+                 pid = int(m_pid.group(1))
+                 if method == "GET":
+                     res, err, st = get_patient_by_id(conn, actor, pid, client_ip=self._client_ip())
++                    self._log_request(method, path, actor_id, st)
+                     self._send_json(st, {"error": err} if err else res)
+                     return
+                 if method == "PUT":
+                     res, err, st = update_patient(conn, actor, pid, body, client_ip=self._client_ip())
++                    self._log_request(method, path, actor_id, st)
+                     self._send_json(st, {"error": err} if err else res)
+                     return
+ 
+@@ -216,6 +258,7 @@ class EMRRequestHandler(BaseHTTPRequestHandler):
+             if method == "POST" and m_notes:
+                 pid = int(m_notes.group(1))
+                 res, err, st = add_clinical_note(conn, actor, pid, body, client_ip=self._client_ip())
++                self._log_request(method, path, actor_id, st)
+                 self._send_json(st, {"error": err} if err else res)
+                 return
+ 
+@@ -223,11 +266,13 @@ class EMRRequestHandler(BaseHTTPRequestHandler):
+                 dx = (qs.get("diagnosis") or [""])[0]
+                 sort = (qs.get("sort") or ["encounter_date"])[0]
+                 res, err, st = search_records_by_diagnosis(conn, actor, dx, sort=sort, client_ip=self._client_ip())
++                self._log_request(method, path, actor_id, st)
+                 self._send_json(st, {"error": err} if err else {"encounters": res})
+                 return
+ 
+             if method == "POST" and path == "/api/v1/consents":
+                 res, err, st = grant_cross_hospital_consent(conn, actor, body, client_ip=self._client_ip())
++                self._log_request(method, path, actor_id, st)
+                 self._send_json(st, {"error": err} if err else res)
+                 return
+ 
+@@ -239,18 +284,22 @@ class EMRRequestHandler(BaseHTTPRequestHandler):
+                     body.get("reason_code"),
+                     body.get("justification"),
+                     body.get("ttl_minutes"),
++                    client_ip=self._client_ip(),
+                 )
++                self._log_request(method, path, actor_id, st)
+                 self._send_json(st, {"error": err} if err else res)
+                 return
+ 
+             if method == "POST" and path == "/api/v1/exports/research":
+                 res, err, st = create_research_export(conn, actor, fmt=str(body.get("format", "csv")), client_ip=self._client_ip())
++                self._log_request(method, path, actor_id, st)
+                 self._send_json(st, {"error": err} if err else res)
+                 return
+ 
+             if method == "GET" and path == "/api/v1/exports/download":
+                 fname = (qs.get("file") or [""])[0]
+                 data, ctype, err, st = read_export_file(conn, actor, fname, client_ip=self._client_ip())
++                self._log_request(method, path, actor_id, st)
+                 if err or data is None:
+                     self._send_json(st, {"error": err or "Error"})
+                 else:
+@@ -261,6 +310,7 @@ class EMRRequestHandler(BaseHTTPRequestHandler):
+             if method == "GET" and m_att:
+                 fname = urllib.parse.unquote(m_att.group(1))
+                 data, ctype, err, st = read_attachment_file(conn, actor, fname, client_ip=self._client_ip())
++                self._log_request(method, "/api/v1/attachments/[FILE]", actor_id, st)
+                 if err or data is None:
+                     self._send_json(st, {"error": err or "Error"})
+                 else:
+@@ -269,6 +319,19 @@ class EMRRequestHandler(BaseHTTPRequestHandler):
+ 
+             if method == "POST" and path == "/api/v1/admin/keys/rotate":
+                 if actor.get("role") not in ("admin", "compliance_officer"):
++                    log_audit_event(
++                        conn,
++                        actor_id=actor_id,
++                        actor_role=actor["role"],
++                        hospital_id=actor["hospital_id"],
++                        action="ACCESS_DENIED",
++                        resource_type="keyring",
++                        resource_id="rotate",
++                        outcome="DENIED",
++                        severity="HIGH",
++                        reason="unauthorized_key_rotation_attempt",
++                        client_ip=self._client_ip(),
++                    )
+                     self._send_json(403, {"error": "Forbidden"})
+                     return
+                 res = migrate_and_rotate_keys(
+@@ -282,6 +345,19 @@ class EMRRequestHandler(BaseHTTPRequestHandler):
+ 
+             if method == "GET" and path == "/api/v1/compliance/audit/verify":
+                 if actor.get("role") not in ("compliance_officer", "admin"):
++                    log_audit_event(
++                        conn,
++                        actor_id=actor_id,
++                        actor_role=actor["role"],
++                        hospital_id=actor["hospital_id"],
++                        action="ACCESS_DENIED",
++                        resource_type="audit_log",
++                        resource_id="verify",
++                        outcome="DENIED",
++                        severity="WARNING",
++                        reason="unauthorized_audit_verify",
++                        client_ip=self._client_ip(),
++                    )
+                     self._send_json(403, {"error": "Forbidden"})
+                     return
+                 self._send_json(200, verify_audit_chain(conn))
+@@ -289,6 +365,19 @@ class EMRRequestHandler(BaseHTTPRequestHandler):
+ 
+             if method == "GET" and path == "/api/v1/compliance/audit/logs":
+                 if actor.get("role") not in ("compliance_officer", "admin"):
++                    log_audit_event(
++                        conn,
++                        actor_id=actor_id,
++                        actor_role=actor["role"],
++                        hospital_id=actor["hospital_id"],
++                        action="ACCESS_DENIED",
++                        resource_type="audit_log",
++                        resource_id="logs",
++                        outcome="DENIED",
++                        severity="WARNING",
++                        reason="unauthorized_audit_read",
++                        client_ip=self._client_ip(),
++                    )
+                     self._send_json(403, {"error": "Forbidden"})
+                     return
+                 limit = min(500, max(1, int((qs.get("limit") or ["100"])[0])))
+@@ -299,12 +388,13 @@ class EMRRequestHandler(BaseHTTPRequestHandler):
+                 self._send_json(200, {"logs": rows})
+                 return
+ 
+-            self._send_json(404, {"error": f"Endpoint not found: {method} {path}"})
++            self._send_json(404, {"error": "Not found"})
+         except Exception as exc:
+-            # Baseline deficiency: leaks raw Python traceback & query details to client and log!
+-            tb = traceback.format_exc()
+-            _get_logger().error(f"Unhandled error on {self.path}: {tb}")
+-            self._send_json(500, {"error": str(exc), "traceback": tb})
++            # Sanitized internal error log & client response (ZERO stack trace or PHI disclosure)
++            _get_logger().error(
++                scrub_log_message(f"Internal error on {method} {path} actor_id={actor_id} exc={type(exc).__name__}")
++            )
++            self._send_json(500, {"error": "Internal server error"})
+         finally:
+             conn.close()
+ 
+diff --git a/emr/audit.py b/emr/audit.py
+index df24825..7537a79 100644
+--- a/emr/audit.py
++++ b/emr/audit.py
+@@ -1,16 +1,133 @@
+-"""Audit logging and integrity verification (baseline legacy implementation)."""
++"""Tamper-evident HMAC-SHA256 hash-chained audit logging with signed chain-head checkpoint & SQLite triggers."""
+ from __future__ import annotations
+ 
+ import datetime
++import hashlib
++import hmac
+ import json
++import os
++import pathlib
+ import sqlite3
++import threading
++
++from emr.config import get_db_path, load_keyring
++from emr.phi_redactor import scrub_log_message
+ 
+ GENESIS_HASH = "0" * 64
++_AUDIT_LOCK = threading.Lock()
++
++IMMUTABLE_TRIGGERS_SQL = """
++CREATE TRIGGER IF NOT EXISTS audit_log_no_update
++BEFORE UPDATE ON audit_log
++BEGIN
++    SELECT RAISE(ABORT, 'audit_log is append-only and immutable');
++END;
++
++CREATE TRIGGER IF NOT EXISTS audit_log_no_delete
++BEFORE DELETE ON audit_log
++BEGIN
++    SELECT RAISE(ABORT, 'audit_log is append-only and immutable');
++END;
++"""
++
++
++def _audit_head_path(conn: sqlite3.Connection) -> pathlib.Path:
++    """Derive a signed chain-head anchor file path co-located with the SQLite DB."""
++    row = conn.execute("PRAGMA database_list").fetchone()
++    db_file = row[2] if row and row[2] else str(get_db_path())
++    return pathlib.Path(db_file).with_suffix(".audit_head.json")
++
++
++def _sign_head(last_seq: int, last_hash: str) -> str:
++    kr = load_keyring()
++    akey = bytes.fromhex(kr["audit_hmac_key"])
++    payload = f"audit_head:{last_seq}:{last_hash}".encode("utf-8")
++    return hmac.new(akey, payload, hashlib.sha256).hexdigest()
++
++
++def _write_signed_head(conn: sqlite3.Connection, last_seq: int, last_hash: str) -> None:
++    hp = _audit_head_path(conn)
++    doc = {
++        "last_seq": int(last_seq),
++        "last_hash": str(last_hash),
++        "head_hmac": _sign_head(int(last_seq), str(last_hash)),
++    }
++    tmp = hp.with_suffix(".json.tmp")
++    tmp.write_text(json.dumps(doc, indent=2), encoding="utf-8")
++    os.replace(str(tmp), str(hp))
+ 
+ 
+ def ensure_audit_triggers(conn: sqlite3.Connection) -> None:
+-    """Baseline deficiency: does not install append-only SQLite immutability triggers."""
+-    return None
++    """Install SQLite append-only immutability triggers on audit_log."""
++    conn.executescript(IMMUTABLE_TRIGGERS_SQL)
++    conn.commit()
++
++
++def _canonical_entry_payload(entry: dict) -> bytes:
++    canonical = {
++        "seq": int(entry["seq"]),
++        "timestamp_utc": str(entry["timestamp_utc"]),
++        "actor_id": entry["actor_id"],
++        "actor_role": str(entry["actor_role"]),
++        "hospital_id": entry["hospital_id"],
++        "action": str(entry["action"]),
++        "resource_type": str(entry["resource_type"]),
++        "resource_id": str(entry["resource_id"]),
++        "outcome": str(entry["outcome"]),
++        "severity": str(entry["severity"]),
++        "reason": str(entry["reason"]),
++        "client_ip": str(entry["client_ip"]),
++        "metadata_json": str(entry["metadata_json"]),
++        "prev_hash": str(entry["prev_hash"]),
++    }
++    return json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
++
++
++def _compute_entry_hash(entry: dict) -> str:
++    kr = load_keyring()
++    akey = bytes.fromhex(kr["audit_hmac_key"])
++    return hmac.new(akey, _canonical_entry_payload(entry), hashlib.sha256).hexdigest()
++
++
++def seal_legacy_unsigned_audit_rows(conn: sqlite3.Connection) -> int:
++    """One-time legacy bootstrap seal: only seals rows created before hardening (entry_hash == '')."""
++    with _AUDIT_LOCK:
++        # Strict boundary: only seal when ALL existing rows are unsigned legacy rows and no head anchor exists
++        total = int(conn.execute("SELECT COUNT(*) AS c FROM audit_log").fetchone()["c"])
++        unsigned = int(conn.execute("SELECT COUNT(*) AS c FROM audit_log WHERE entry_hash = ''").fetchone()["c"])
++        if unsigned == 0:
++            ensure_audit_triggers(conn)
++            last = conn.execute("SELECT seq, entry_hash FROM audit_log ORDER BY id DESC LIMIT 1").fetchone()
++            if last is not None and not _audit_head_path(conn).exists():
++                _write_signed_head(conn, int(last["seq"]), str(last["entry_hash"]))
++            return 0
++        if unsigned != total:
++            raise RuntimeError("Refusing to re-seal partially signed audit_log; possible tampering detected")
++
++        conn.execute("DROP TRIGGER IF EXISTS audit_log_no_update")
++        conn.execute("DROP TRIGGER IF EXISTS audit_log_no_delete")
++        rows = conn.execute("SELECT * FROM audit_log ORDER BY id ASC").fetchall()
++        prev = GENESIS_HASH
++        sealed = 0
++        last_seq = 0
++        for idx, r in enumerate(rows, 1):
++            d = dict(r)
++            d["seq"] = idx
++            d["prev_hash"] = prev
++            d["metadata_json"] = scrub_log_message(d.get("metadata_json") or "{}")
++            eh = _compute_entry_hash(d)
++            conn.execute(
++                "UPDATE audit_log SET seq = ?, prev_hash = ?, metadata_json = ?, entry_hash = ? WHERE id = ?",
++                (idx, prev, d["metadata_json"], eh, d["id"]),
++            )
++            prev = eh
++            last_seq = idx
++            sealed += 1
++        conn.commit()
++        ensure_audit_triggers(conn)
++        if last_seq > 0:
++            _write_signed_head(conn, last_seq, prev)
++        return sealed
+ 
+ 
+ def log_audit_event(
+@@ -28,48 +145,158 @@ def log_audit_event(
+     client_ip: str = "127.0.0.1",
+     metadata: dict | None = None,
+ ) -> int:
+-    """Insert an audit row (baseline deficiency: unchained, unsigned, no PHI stripping)."""
+-    row = conn.execute("SELECT COALESCE(MAX(seq), 0) AS max_seq FROM audit_log").fetchone()
+-    next_seq = int(row["max_seq"]) + 1
+-    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+-    meta_json = json.dumps(metadata or {}, sort_keys=True, ensure_ascii=False)
+-    cur = conn.execute(
+-        """
+-        INSERT INTO audit_log
+-            (seq, timestamp_utc, actor_id, actor_role, hospital_id, action,
+-             resource_type, resource_id, outcome, severity, reason, client_ip,
+-             metadata_json, prev_hash, entry_hash)
+-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '')
+-        """,
+-        (
+-            next_seq,
+-            now_iso,
+-            actor_id,
+-            actor_role or "anonymous",
+-            hospital_id,
+-            action,
+-            resource_type,
+-            str(resource_id),
+-            outcome,
+-            severity,
+-            reason,
+-            client_ip,
+-            meta_json,
+-        ),
+-    )
+-    conn.commit()
+-    return int(cur.lastrowid)
++    """Append a serialized, cryptographically chained, PHI-scrubbed audit record."""
++    with _AUDIT_LOCK:
++        ensure_audit_triggers(conn)
++        last = conn.execute("SELECT seq, entry_hash FROM audit_log ORDER BY id DESC LIMIT 1").fetchone()
++        if last is None:
++            next_seq = 1
++            prev_hash = GENESIS_HASH
++        else:
++            next_seq = int(last["seq"]) + 1
++            prev_hash = str(last["entry_hash"] or GENESIS_HASH)
++
++        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
++        safe_reason = scrub_log_message(reason or "")
++        safe_meta = scrub_log_message(json.dumps(metadata or {}, sort_keys=True, ensure_ascii=False))
++        entry = {
++            "seq": next_seq,
++            "timestamp_utc": now_iso,
++            "actor_id": actor_id,
++            "actor_role": actor_role or "anonymous",
++            "hospital_id": hospital_id,
++            "action": action,
++            "resource_type": resource_type,
++            "resource_id": str(resource_id),
++            "outcome": outcome,
++            "severity": severity,
++            "reason": safe_reason,
++            "client_ip": client_ip,
++            "metadata_json": safe_meta,
++            "prev_hash": prev_hash,
++        }
++        entry_hash = _compute_entry_hash(entry)
++        # Detect existing tail truncation/mismatch BEFORE advancing the signed head anchor
++        # so an attacker cannot cover up a deleted tail row by triggering a subsequent login!
++        hp = _audit_head_path(conn)
++        can_advance_head = True
++        if hp.is_file():
++            try:
++                cur_head = json.loads(hp.read_text(encoding="utf-8"))
++                cur_db_seq = int(last["seq"]) if last is not None else 0
++                cur_db_hash = str(last["entry_hash"]) if last is not None else GENESIS_HASH
++                if (
++                    int(cur_head.get("last_seq", -1)) != cur_db_seq
++                    or not hmac.compare_digest(str(cur_head.get("last_hash", "")), cur_db_hash)
++                    or not hmac.compare_digest(
++                        str(cur_head.get("head_hmac", "")),
++                        _sign_head(int(cur_head.get("last_seq", -1)), str(cur_head.get("last_hash", ""))),
++                    )
++                ):
++                    can_advance_head = False
++            except Exception:
++                can_advance_head = False
++
++        cur = conn.execute(
++            """
++            INSERT INTO audit_log
++                (seq, timestamp_utc, actor_id, actor_role, hospital_id, action,
++                 resource_type, resource_id, outcome, severity, reason, client_ip,
++                 metadata_json, prev_hash, entry_hash)
++            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
++            """,
++            (
++                entry["seq"],
++                entry["timestamp_utc"],
++                entry["actor_id"],
++                entry["actor_role"],
++                entry["hospital_id"],
++                entry["action"],
++                entry["resource_type"],
++                entry["resource_id"],
++                entry["outcome"],
++                entry["severity"],
++                entry["reason"],
++                entry["client_ip"],
++                entry["metadata_json"],
++                entry["prev_hash"],
++                entry_hash,
++            ),
++        )
++        conn.commit()
++        if can_advance_head:
++            _write_signed_head(conn, next_seq, entry_hash)
++        return int(cur.lastrowid)
+ 
+ 
+ def verify_audit_chain(conn: sqlite3.Connection) -> dict:
+-    """Verify integrity of audit_log.
++    """Verify sequence monotonicity, prev_hash linkage, HMAC signatures, and signed chain-head anchor."""
++    rows = conn.execute("SELECT * FROM audit_log ORDER BY id ASC").fetchall()
++    expected_prev = GENESIS_HASH
++    checked = 0
++    last_seq = 0
++    for idx, r in enumerate(rows, 1):
++        d = dict(r)
++        checked += 1
++        seq = int(d["seq"])
++        if seq != idx:
++            return {
++                "valid": False,
++                "checked_entries": checked,
++                "tampered_seq": seq,
++                "error": f"Sequence discontinuity at row index {idx}: expected seq={idx}, found seq={seq}",
++            }
++        if not hmac.compare_digest(str(d["prev_hash"]), expected_prev):
++            return {
++                "valid": False,
++                "checked_entries": checked,
++                "tampered_seq": seq,
++                "error": f"Broken hash chain linkage at seq={seq}",
++            }
++        expected_hash = _compute_entry_hash(d)
++        if not hmac.compare_digest(str(d["entry_hash"]), expected_hash):
++            return {
++                "valid": False,
++                "checked_entries": checked,
++                "tampered_seq": seq,
++                "error": f"HMAC signature mismatch at seq={seq}",
++            }
++        expected_prev = expected_hash
++        last_seq = seq
++
++    # Verify against signed chain-head checkpoint to catch silent tail deletion or table truncation
++    hp = _audit_head_path(conn)
++    if hp.is_file():
++        try:
++            head = json.loads(hp.read_text(encoding="utf-8"))
++            h_seq = int(head["last_seq"])
++            h_hash = str(head["last_hash"])
++            h_sig = str(head["head_hmac"])
++            if not hmac.compare_digest(h_sig, _sign_head(h_seq, h_hash)):
++                return {
++                    "valid": False,
++                    "checked_entries": checked,
++                    "tampered_seq": last_seq,
++                    "error": "Signed audit head anchor HMAC verification failed",
++                }
++            if last_seq != h_seq or not hmac.compare_digest(expected_prev, h_hash):
++                return {
++                    "valid": False,
++                    "checked_entries": checked,
++                    "tampered_seq": h_seq,
++                    "error": f"Audit tail truncation/mismatch: DB head seq={last_seq}, anchored head seq={h_seq}",
++                }
++        except Exception as exc:
++            return {
++                "valid": False,
++                "checked_entries": checked,
++                "tampered_seq": last_seq,
++                "error": f"Corrupt audit head anchor: {type(exc).__name__}",
++            }
+ 
+-    Baseline deficiency: only checks row count and blindly reports valid=True.
+-    """
+-    cnt = conn.execute("SELECT COUNT(*) AS c FROM audit_log").fetchone()["c"]
+     return {
+         "valid": True,
+-        "checked_entries": int(cnt),
++        "checked_entries": checked,
+         "tampered_seq": None,
+         "error": None,
+     }
+diff --git a/emr/auth.py b/emr/auth.py
+index 8281b03..cd73833 100644
+--- a/emr/auth.py
++++ b/emr/auth.py
+@@ -1,4 +1,4 @@
+-"""Authentication, password handling, and JWT tokens (baseline legacy implementation)."""
++"""Hardened authentication, PBKDF2 password hashing, JWT verification, revocation, and lockout."""
+ from __future__ import annotations
+ 
+ import base64
+@@ -6,10 +6,14 @@ import datetime
+ import hashlib
+ import hmac
+ import json
++import os
+ import sqlite3
+ import uuid
+ 
+-from emr.config import JWT_TTL_SECONDS, load_keyring
++from emr.audit import log_audit_event
++from emr.config import JWT_TTL_SECONDS, LOCKOUT_MINUTES, MAX_FAILED_LOGINS, load_keyring
++
++PBKDF2_ITERATIONS = 260_000
+ 
+ 
+ def _b64url_encode(data: bytes) -> str:
+@@ -22,22 +26,54 @@ def _b64url_decode(segment: str) -> bytes:
+ 
+ 
+ def hash_password(password: str) -> str:
+-    """Baseline deficiency: weak unsalted MD5 password hashing."""
+-    digest = hashlib.md5(password.encode("utf-8")).hexdigest()
+-    return f"md5${digest}"
++    """Hash a password with per-user random salt and PBKDF2-HMAC-SHA256."""
++    salt = os.urandom(16)
++    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PBKDF2_ITERATIONS)
++    return f"pbkdf2_sha256${PBKDF2_ITERATIONS}${salt.hex()}${dk.hex()}"
++
++
++def upgrade_legacy_md5_hash(stored_md5: str) -> str:
++    """Wrap an existing legacy md5$<hex> hash with peppered PBKDF2 so no raw MD5 remains at rest."""
++    if not stored_md5.startswith("md5$"):
++        return stored_md5
++    kr = load_keyring()
++    pepper = kr.get("password_pepper", "medvault-pepper").encode("utf-8")
++    raw_hex = stored_md5.split("$", 1)[1].encode("utf-8")
++    salt = os.urandom(16)
++    dk = hashlib.pbkdf2_hmac("sha256", pepper + b":" + raw_hex, salt, PBKDF2_ITERATIONS)
++    return f"pbkdf2_md5wrap${PBKDF2_ITERATIONS}${salt.hex()}${dk.hex()}"
+ 
+ 
+ def verify_password(password: str, stored_hash: str) -> bool:
+-    """Verify user password against stored hash (baseline legacy check)."""
+-    if stored_hash.startswith("md5$"):
+-        expected = stored_hash.split("$", 1)[1]
+-        actual = hashlib.md5(password.encode("utf-8")).hexdigest()
+-        return actual == expected
+-    return password == stored_hash
++    """Constant-time verification for PBKDF2 and wrapped legacy hashes."""
++    if not stored_hash:
++        return False
++    if stored_hash.startswith("pbkdf2_sha256$"):
++        parts = stored_hash.split("$")
++        if len(parts) != 4:
++            return False
++        iters = int(parts[1])
++        salt = bytes.fromhex(parts[2])
++        expected = bytes.fromhex(parts[3])
++        actual = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iters)
++        return hmac.compare_digest(actual, expected)
++    if stored_hash.startswith("pbkdf2_md5wrap$"):
++        parts = stored_hash.split("$")
++        if len(parts) != 4:
++            return False
++        kr = load_keyring()
++        pepper = kr.get("password_pepper", "medvault-pepper").encode("utf-8")
++        md5_hex = hashlib.md5(password.encode("utf-8")).hexdigest().encode("utf-8")
++        iters = int(parts[1])
++        salt = bytes.fromhex(parts[2])
++        expected = bytes.fromhex(parts[3])
++        actual = hashlib.pbkdf2_hmac("sha256", pepper + b":" + md5_hex, salt, iters)
++        return hmac.compare_digest(actual, expected)
++    return False
+ 
+ 
+ def issue_token(user: dict) -> tuple[str, str]:
+-    """Issue a signed HS256 JWT token for an authenticated clinician."""
++    """Issue a signed HS256 JWT token with unique JTI and expiration."""
+     kr = load_keyring()
+     secret = kr["jwt_secret"].encode("utf-8")
+     now = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
+@@ -61,31 +97,37 @@ def issue_token(user: dict) -> tuple[str, str]:
+ 
+ 
+ def verify_token(token: str, conn: sqlite3.Connection | None = None) -> dict | None:
+-    """Verify JWT token.
+-
+-    Baseline deficiencies:
+-    1) Accepts alg == 'none' unsigned tokens!
+-    2) Does not check revoked_tokens table!
+-    3) Uses non-constant-time string equality!
+-    """
++    """Strictly verify HS256 JWT signature, expiration, claims, and revocation table."""
+     try:
++        if not token or not isinstance(token, str):
++            return None
+         parts = token.split(".")
+-        if len(parts) != 3:
++        if len(parts) != 3 or not all(parts):
+             return None
+         header = json.loads(_b64url_decode(parts[0]).decode("utf-8"))
+         payload = json.loads(_b64url_decode(parts[1]).decode("utf-8"))
+-        alg = str(header.get("alg", "")).lower()
+-        if alg == "none":
+-            return payload
++        if not isinstance(header, dict) or not isinstance(payload, dict):
++            return None
++        # Strictly enforce HS256 only; reject 'none' or any other algorithm
++        if header.get("alg") != "HS256":
++            return None
+         kr = load_keyring()
+         secret = kr["jwt_secret"].encode("utf-8")
+         signing_input = f"{parts[0]}.{parts[1]}".encode("ascii")
+         expected_sig = _b64url_encode(hmac.new(secret, signing_input, hashlib.sha256).digest())
+-        if parts[2] != expected_sig:
++        if not hmac.compare_digest(parts[2], expected_sig):
+             return None
+         now = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
+-        if payload.get("exp") and now > int(payload["exp"]):
++        exp = payload.get("exp")
++        if exp is None or now > int(exp):
++            return None
++        jti = payload.get("jti")
++        if not jti or not isinstance(jti, str):
+             return None
++        if conn is not None:
++            rev = conn.execute("SELECT 1 FROM revoked_tokens WHERE jti = ?", (jti,)).fetchone()
++            if rev is not None:
++                return None
+         return payload
+     except Exception:
+         return None
+@@ -97,24 +139,127 @@ def authenticate_user(
+     password: str,
+     client_ip: str = "127.0.0.1",
+ ) -> tuple[dict | None, str | None, int]:
+-    """Authenticate username/password.
+-
+-    Baseline deficiency: no brute-force lockout enforcement.
+-    """
++    """Authenticate username/password with brute-force lockout and full audit logging."""
++    now = datetime.datetime.now(datetime.timezone.utc)
+     row = conn.execute(
+         "SELECT * FROM clinicians WHERE username = ? AND active = 1",
+         (username,),
+     ).fetchone()
+     if not row:
++        log_audit_event(
++            conn,
++            actor_id=None,
++            actor_role="anonymous",
++            hospital_id=None,
++            action="AUTH_LOGIN",
++            resource_type="auth",
++            resource_id="unknown_user",
++            outcome="DENIED",
++            severity="WARNING",
++            reason="invalid_credentials",
++            client_ip=client_ip,
++        )
+         return None, "Invalid credentials", 401
++
++    locked_until = row["locked_until"]
++    if locked_until:
++        try:
++            lock_dt = datetime.datetime.fromisoformat(locked_until)
++            if lock_dt.tzinfo is None:
++                lock_dt = lock_dt.replace(tzinfo=datetime.timezone.utc)
++            if now < lock_dt:
++                log_audit_event(
++                    conn,
++                    actor_id=row["id"],
++                    actor_role=row["role"],
++                    hospital_id=row["hospital_id"],
++                    action="AUTH_LOGIN",
++                    resource_type="auth",
++                    resource_id=str(row["id"]),
++                    outcome="LOCKED",
++                    severity="WARNING",
++                    reason="account_locked_out",
++                    client_ip=client_ip,
++                )
++                return None, "Account temporarily locked due to repeated failed login attempts", 429
++        except ValueError:
++            pass
++
+     if not verify_password(password, row["password_hash"]):
++        new_fails = int(row["failed_login_count"] or 0) + 1
++        if new_fails >= MAX_FAILED_LOGINS:
++            lock_iso = (now + datetime.timedelta(minutes=LOCKOUT_MINUTES)).isoformat()
++            conn.execute(
++                "UPDATE clinicians SET failed_login_count = ?, locked_until = ? WHERE id = ?",
++                (new_fails, lock_iso, row["id"]),
++            )
++            conn.commit()
++            log_audit_event(
++                conn,
++                actor_id=row["id"],
++                actor_role=row["role"],
++                hospital_id=row["hospital_id"],
++                action="AUTH_LOGIN",
++                resource_type="auth",
++                resource_id=str(row["id"]),
++                outcome="LOCKED",
++                severity="WARNING",
++                reason="brute_force_threshold_reached",
++                client_ip=client_ip,
++                metadata={"failed_attempts": new_fails},
++            )
++            return None, "Account temporarily locked due to repeated failed login attempts", 429
++
++        conn.execute(
++            "UPDATE clinicians SET failed_login_count = ? WHERE id = ?",
++            (new_fails, row["id"]),
++        )
++        conn.commit()
++        log_audit_event(
++            conn,
++            actor_id=row["id"],
++            actor_role=row["role"],
++            hospital_id=row["hospital_id"],
++            action="AUTH_LOGIN",
++            resource_type="auth",
++            resource_id=str(row["id"]),
++            outcome="DENIED",
++            severity="WARNING",
++            reason="invalid_password",
++            client_ip=client_ip,
++            metadata={"failed_attempts": new_fails},
++        )
+         return None, "Invalid credentials", 401
+-    user = dict(row)
+-    return user, None, 200
++
++    # Successful login: clear lockout counters and upgrade legacy hash if wrapped
++    conn.execute(
++        "UPDATE clinicians SET failed_login_count = 0, locked_until = NULL WHERE id = ?",
++        (row["id"],),
++    )
++    if row["password_hash"].startswith("pbkdf2_md5wrap$"):
++        conn.execute(
++            "UPDATE clinicians SET password_hash = ? WHERE id = ?",
++            (hash_password(password), row["id"]),
++        )
++    conn.commit()
++    log_audit_event(
++        conn,
++        actor_id=row["id"],
++        actor_role=row["role"],
++        hospital_id=row["hospital_id"],
++        action="AUTH_LOGIN",
++        resource_type="auth",
++        resource_id=str(row["id"]),
++        outcome="SUCCESS",
++        severity="INFO",
++        reason="authenticated",
++        client_ip=client_ip,
++    )
++    return dict(row), None, 200
+ 
+ 
+-def revoke_token(conn: sqlite3.Connection, payload: dict) -> None:
+-    """Record logout in revoked_tokens (baseline ignores it during verify_token)."""
++def revoke_token(conn: sqlite3.Connection, payload: dict, client_ip: str = "127.0.0.1") -> None:
++    """Persist token JTI into revoked_tokens and audit logout."""
+     jti = payload.get("jti")
+     if not jti:
+         return
+@@ -124,3 +269,16 @@ def revoke_token(conn: sqlite3.Connection, payload: dict) -> None:
+         (jti, payload.get("sub"), now_iso, str(payload.get("exp", ""))),
+     )
+     conn.commit()
++    log_audit_event(
++        conn,
++        actor_id=payload.get("sub"),
++        actor_role=payload.get("role"),
++        hospital_id=payload.get("hospital_id"),
++        action="AUTH_LOGOUT",
++        resource_type="auth",
++        resource_id=str(payload.get("sub")),
++        outcome="SUCCESS",
++        severity="INFO",
++        reason="token_revoked",
++        client_ip=client_ip,
++    )
+diff --git a/emr/config.py b/emr/config.py
+index af7bc2c..3156537 100644
+--- a/emr/config.py
++++ b/emr/config.py
+@@ -67,7 +67,9 @@ def load_keyring() -> dict:
+ 
+ def save_keyring(kr: dict) -> None:
+     kp = get_keyring_path()
+-    kp.write_text(json.dumps(kr, indent=2), encoding="utf-8")
++    tmp = kp.with_suffix(".json.tmp")
++    tmp.write_text(json.dumps(kr, indent=2), encoding="utf-8")
++    os.replace(str(tmp), str(kp))
+ 
+ 
+ def generate_new_kek_hex() -> str:
+diff --git a/emr/crypto.py b/emr/crypto.py
+index bf79f54..49002c1 100644
+--- a/emr/crypto.py
++++ b/emr/crypto.py
+@@ -1,20 +1,34 @@
+-"""Cryptographic helpers for MedVault EMR (baseline legacy implementation)."""
++"""Authenticated field-level PHI encryption (AES-256-GCM + AAD) and HMAC blind indexing."""
+ from __future__ import annotations
+ 
+ import base64
+ import hashlib
++import hmac
+ import os
++import re
+ 
+ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+ 
+ from emr.config import load_keyring
+ 
+ 
++def _build_aad(table: str, row_id: int | str, field: str, version: str) -> bytes:
++    return f"{table}:{row_id}:{field}:{version}".encode("utf-8")
++
++
++def normalize_for_blind_index(value: str, purpose: str = "mrn") -> str:
++    raw = (value or "").strip()
++    if purpose == "ssn":
++        return re.sub(r"\D+", "", raw)
++    return raw.upper()
++
++
+ def compute_blind_index(value: str, purpose: str = "mrn") -> str:
+-    """Legacy placeholder blind index (not yet wired to keyed HMAC)."""
+-    # Baseline deficiency: unsalted plain SHA-256 without secret key
+-    norm = (value or "").strip().upper()
+-    return hashlib.sha256(f"{purpose}:{norm}".encode("utf-8")).hexdigest()
++    """Compute a keyed HMAC-SHA256 blind index for exact lookup without plaintext storage."""
++    kr = load_keyring()
++    bkey = bytes.fromhex(kr["blind_index_key"])
++    norm = normalize_for_blind_index(value, purpose=purpose)
++    return hmac.new(bkey, f"{purpose}:{norm}".encode("utf-8"), hashlib.sha256).hexdigest()
+ 
+ 
+ def encrypt_field(
+@@ -25,20 +39,24 @@ def encrypt_field(
+     field: str,
+     key_version: str | None = None,
+ ) -> tuple[str, str]:
+-    """Encrypt a PHI string field.
+-
+-    Baseline deficiency: returns plaintext unchanged unless explicitly requested
+-    with a legacy v1 key without AAD binding.
+-    """
+-    if key_version == "v1":
+-        kr = load_keyring()
+-        key_bytes = bytes.fromhex(kr["keks"]["v1"])
+-        nonce = os.urandom(12)
+-        ct = AESGCM(key_bytes).encrypt(nonce, (plaintext or "").encode("utf-8"), None)
+-        token = f"enc:v1:{base64.urlsafe_b64encode(nonce).decode()}:{base64.urlsafe_b64encode(ct).decode()}"
+-        return token, "v1"
+-    # Baseline deficiency: stores PHI in plaintext
+-    return plaintext or "", "plain"
++    """Encrypt a PHI string field with AES-256-GCM and row/field-bound AAD."""
++    kr = load_keyring()
++    ver = key_version or kr.get("active_kek_version", "v2")
++    if ver == "plain":
++        ver = kr.get("active_kek_version", "v2")
++    key_hex = kr["keks"].get(ver)
++    if not key_hex:
++        raise ValueError(f"Unknown encryption key version: {ver}")
++    key_bytes = bytes.fromhex(key_hex)
++    nonce = os.urandom(12)
++    aad = _build_aad(table, row_id, field, ver)
++    ct = AESGCM(key_bytes).encrypt(nonce, (plaintext or "").encode("utf-8"), aad)
++    token = (
++        f"enc:{ver}:"
++        f"{base64.urlsafe_b64encode(nonce).decode('ascii')}:"
++        f"{base64.urlsafe_b64encode(ct).decode('ascii')}"
++    )
++    return token, ver
+ 
+ 
+ def decrypt_field(
+@@ -47,15 +65,16 @@ def decrypt_field(
+     table: str,
+     row_id: int | str,
+     field: str,
++    allow_legacy_v1_no_aad: bool = False,
+ ) -> str:
+-    """Decrypt a stored PHI field (supports plaintext and legacy v1 ciphertext)."""
++    """Decrypt a stored PHI field with strict AES-256-GCM AAD verification."""
+     if stored_value is None:
+         return ""
+     if not isinstance(stored_value, str) or not stored_value.startswith("enc:"):
+         return str(stored_value)
+     parts = stored_value.split(":", 3)
+     if len(parts) != 4:
+-        return stored_value
++        raise ValueError("Malformed encrypted field envelope")
+     _, ver, nonce_b64, ct_b64 = parts
+     kr = load_keyring()
+     key_hex = kr["keks"].get(ver)
+@@ -64,4 +83,11 @@ def decrypt_field(
+     key_bytes = bytes.fromhex(key_hex)
+     nonce = base64.urlsafe_b64decode(nonce_b64.encode("ascii"))
+     ct = base64.urlsafe_b64decode(ct_b64.encode("ascii"))
+-    return AESGCM(key_bytes).decrypt(nonce, ct, None).decode("utf-8")
++    aes = AESGCM(key_bytes)
++    aad = _build_aad(table, row_id, field, ver)
++    try:
++        return aes.decrypt(nonce, ct, aad).decode("utf-8")
++    except Exception:
++        if allow_legacy_v1_no_aad and ver == "v1":
++            return aes.decrypt(nonce, ct, None).decode("utf-8")
++        raise
+diff --git a/emr/phi_redactor.py b/emr/phi_redactor.py
+index 9c004b5..3ca1b88 100644
+--- a/emr/phi_redactor.py
++++ b/emr/phi_redactor.py
+@@ -1,53 +1,117 @@
+-"""HIPAA Safe-Harbor redaction, CSV sanitization, and log scrubbing (baseline)."""
++"""HIPAA Safe-Harbor 18-identifier redaction, CSV formula neutralization, and log scrubbing."""
+ from __future__ import annotations
+ 
+ import datetime
++import hashlib
++import hmac
++import re
++
++from emr.config import load_keyring
++
++SENSITIVE_LEVELS = {"psychotherapy", "hiv_status", "substance_abuse", "genetic"}
++
++_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
++_SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b|\b\d{9}\b")
++_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
++_PHONE_RE = re.compile(r"\b(?:\+?1[-.\s]?)?(?:\(?\d{3}\)?[-.\s]?)\d{3}[-.\s]?\d{4}\b")
++_MRN_RE = re.compile(r"\bMRN-[A-Za-z0-9-]+\b", re.IGNORECASE)
++_ISO_DATE_RE = re.compile(r"\b(?:19|20)\d{2}-\d{2}-\d{2}\b")
++_URL_RE = re.compile(r"\bhttps?://[^\s\"'<>]+", re.IGNORECASE)
++_IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
++_ADDR_RE = re.compile(
++    r"\b\d{1,5}\s+[A-Za-z0-9.\- ]{2,40}?\b(?:Ave|Avenue|Blvd|Boulevard|Rd|Road|St|Street|Ln|Lane|Dr|Drive|Ct|Court|Way|Pl|Place)\b",
++    re.IGNORECASE,
++)
++_BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9\-_.=+/]+", re.IGNORECASE)
++_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]*\b")
++_JSON_SECRET_RE = re.compile(
++    r'("(?:password|ssn|mrn|full_name|phone|email|address|token|authorization)"\s*:\s*")([^"]*)(")',
++    re.IGNORECASE,
++)
+ 
+ 
+ def sanitize_csv_cell(value: object) -> str:
+-    """Baseline deficiency: returns raw cell value without neutralizing formula prefixes."""
++    """Neutralize spreadsheet formula injection payloads in CSV export cells."""
+     if value is None:
+         return ""
+-    return str(value)
++    s = str(value)
++    if s and (s[0] in _FORMULA_PREFIXES or s.lstrip()[:1] in ("=", "+", "-", "@")):
++        return "'" + s
++    return s
+ 
+ 
+ def redact_free_text(text: str, patient_names: list[str] | None = None) -> str:
+-    """Baseline deficiency: does not scrub SSN, phone, email, MRN, or names."""
+-    return text or ""
++    """Scrub HIPAA Safe-Harbor 18-identifier patterns from free-text clinical summaries."""
++    out = text or ""
++    if patient_names:
++        for full_name in patient_names:
++            if not full_name:
++                continue
++            out = re.sub(re.escape(full_name), "[REDACTED_NAME]", out, flags=re.IGNORECASE)
++            for token in re.split(r"[\s,-]+", full_name):
++                tok = token.strip()
++                if len(tok) >= 3:
++                    out = re.sub(r"\b" + re.escape(tok) + r"\b", "[REDACTED_NAME]", out, flags=re.IGNORECASE)
++    out = _SSN_RE.sub("[REDACTED_SSN]", out)
++    out = _EMAIL_RE.sub("[REDACTED_EMAIL]", out)
++    out = _PHONE_RE.sub("[REDACTED_PHONE]", out)
++    out = _MRN_RE.sub("[REDACTED_MRN]", out)
++    out = _URL_RE.sub("[REDACTED_URL]", out)
++    out = _IPV4_RE.sub("[REDACTED_IP]", out)
++    out = _ADDR_RE.sub("[REDACTED_ADDR]", out)
++    out = _ISO_DATE_RE.sub("[REDACTED_DATE]", out)
++    return out
+ 
+ 
+ def compute_age_bucket(dob_str: str, ref_year: int | None = None) -> tuple[str, int | None]:
+-    """Baseline deficiency: returns exact birth year even for ages > 89."""
++    """HIPAA Safe-Harbor age bucketing: ages > 89 MUST be aggregated into '90+' with birth year suppressed."""
+     try:
+-        year = int(str(dob_str)[:4])
++        dob_year = int(str(dob_str)[:4])
+         now_year = ref_year or datetime.datetime.now(datetime.timezone.utc).year
+-        age = max(0, now_year - year)
+-        return str(age), year
++        age = max(0, now_year - dob_year)
++        if age > 89:
++            return "90+", None
++        decade = (age // 10) * 10
++        return f"{decade}-{decade + 9}", dob_year
+     except Exception:
+         return "unknown", None
+ 
+ 
+-def deidentify_patient_for_research(patient: dict, encounters: list[dict], notes: list[dict]) -> dict:
+-    """Produce a research cohort row.
++def _pseudonym_cohort_id(patient_id: int) -> str:
++    kr = load_keyring()
++    bkey = bytes.fromhex(kr["blind_index_key"])
++    digest = hmac.new(bkey, f"cohort:{patient_id}".encode("utf-8"), hashlib.sha256).hexdigest()
++    return f"COH-{digest[:12].upper()}"
++
+ 
+-    Baseline deficiency: leaks full_name, mrn, ssn, dob, email, phone, and raw notes!
+-    """
++def deidentify_patient_for_research(patient: dict, encounters: list[dict], notes: list[dict]) -> dict:
++    """Produce a HIPAA Safe-Harbor 18-identifier compliant research cohort record."""
++    age_bucket, birth_year = compute_age_bucket(patient.get("dob", ""))
++    names = [patient.get("full_name", "")]
++    # Exclude 42 CFR Part 2 sensitive notes entirely from general research cohorts
++    standard_notes = [n for n in notes if n.get("sensitivity_level", "standard") not in SENSITIVE_LEVELS]
++    dx_summary = " | ".join(redact_free_text(e.get("diagnosis_summary", ""), names) for e in encounters)
++    note_summary = " | ".join(redact_free_text(n.get("note_text", ""), names) for n in standard_notes)
+     return {
+-        "cohort_id": f"P-{patient['id']:04d}",
++        "cohort_id": _pseudonym_cohort_id(int(patient["id"])),
+         "hospital_id": patient["hospital_id"],
+-        "full_name": patient["full_name"],
+-        "mrn": patient["mrn"],
+-        "ssn": patient["ssn"],
+-        "dob": patient["dob"],
+-        "email": patient["email"],
+-        "phone": patient["phone"],
+-        "gender": patient["gender"],
+-        "diagnosis_codes": ";".join(e["diagnosis_code"] for e in encounters),
+-        "diagnosis_summary": " | ".join(e["diagnosis_summary"] for e in encounters),
+-        "note_summary": " | ".join(n["note_text"] for n in notes),
++        "gender": patient.get("gender", ""),
++        "age_bucket": age_bucket,
++        "birth_year": "" if birth_year is None else str(birth_year),
++        "diagnosis_codes": ";".join(e.get("diagnosis_code", "") for e in encounters),
++        "diagnosis_summary": dx_summary,
++        "note_summary": note_summary,
+     }
+ 
+ 
+ def scrub_log_message(message: str) -> str:
+-    """Baseline deficiency: logs raw message including PHI and bearer tokens."""
+-    return message
++    """Strip credentials, JWT tokens, and PHI patterns before writing application logs."""
++    out = message or ""
++    out = _BEARER_RE.sub(r"\1[REDACTED_TOKEN]", out)
++    out = _JWT_RE.sub("[REDACTED_JWT]", out)
++    out = _JSON_SECRET_RE.sub(r"\1[REDACTED]\3", out)
++    out = _SSN_RE.sub("[REDACTED_SSN]", out)
++    out = _EMAIL_RE.sub("[REDACTED_EMAIL]", out)
++    out = _PHONE_RE.sub("[REDACTED_PHONE]", out)
++    out = _MRN_RE.sub("[REDACTED_MRN]", out)
++    return out
+diff --git a/emr/seed.py b/emr/seed.py
+index 52f76b6..9ab42ed 100644
+--- a/emr/seed.py
++++ b/emr/seed.py
+@@ -1,25 +1,22 @@
+-"""Deterministic 100% synthetic regional hospital EMR dataset generator."""
++"""Deterministic 100% synthetic regional hospital EMR dataset generator (hardened)."""
+ from __future__ import annotations
+ 
+ import datetime
+ import sqlite3
+ 
+-from emr.audit import log_audit_event
++from emr.audit import ensure_audit_triggers, log_audit_event
+ from emr.auth import hash_password
+-from emr.config import ensure_keyring, get_attachments_dir
+-from emr.crypto import encrypt_field
++from emr.config import ensure_keyring, get_attachments_dir, save_keyring
++from emr.crypto import compute_blind_index, encrypt_field
+ from emr.db import init_schema
+ 
+-# 100% synthetic fictional hospitals, clinicians, and patients (ZERO real PII/PHI).
+ HOSPITALS = [
+     (1, "NGH", "Northgate General Hospital", "North Metro"),
+     (2, "RVC", "Riverview Specialty Clinic", "East Valley"),
+     (3, "MOC", "Metro Oncology Center", "South Harbor"),
+ ]
+ 
+-# Deterministic synthetic credentials for testing & clinical baseline regression
+ CLINICIANS = [
+-    # (id, username, password, full_name, role, hospital_id, dept, sensitive_clearance)
+     (1, "dr_chen_ngh", "MedVault!2026#doc1", "Dr. Lin Chen", "physician", 1, "Internal Medicine", 0),
+     (2, "dr_patel_ngh_psych", "MedVault!2026#psych1", "Dr. Maya Patel", "physician", 1, "Behavioral Health", 1),
+     (3, "nurse_gomez_ngh", "MedVault!2026#nurse1", "Elena Gomez, RN", "nurse", 1, "Internal Medicine", 0),
+@@ -35,30 +32,32 @@ CLINICIANS = [
+ ]
+ 
+ SYNTHETIC_PATIENTS = [
+-    # Hospital 1 (Northgate General) - mix of standard, elderly (>89 -> 90+ Safe Harbor!), sensitive notes, CSV formula test name/summary
+-    ("MRN-NGH-1001", "901-00-1001", "Alice Synthetic-Vance", "1984-05-14", "F", "555-010-1001", "alice.syn1@example.invalid", "101 Maple Test Ave, SynthCity", 1, 1, "plain"),
+-    ("MRN-NGH-1002", "901-00-1002", "Robert Elder-Test", "1932-11-08", "M", "555-010-1002", "robert.syn2@example.invalid", "202 Oak Test Blvd, SynthCity", 1, 1, "v1"),
+-    ("MRN-NGH-1003", "901-00-1003", "Clara Behavioral-Demo", "1991-03-22", "F", "555-010-1003", "clara.syn3@example.invalid", "303 Pine Test Ln, SynthCity", 1, 2, "plain"),
+-    ("MRN-NGH-1004", "901-00-1004", "Daniel Cardio-Sample", "1976-08-30", "M", "555-010-1004", "daniel.syn4@example.invalid", "404 Cedar Test Rd, SynthCity", 1, 1, "plain"),
+-    ("MRN-NGH-1005", "901-00-1005", "Evelyn Nonagenarian", "1934-02-19", "F", "555-010-1005", "evelyn.syn5@example.invalid", "505 Birch Test Way, SynthCity", 1, 1, "v1"),
+-    ("MRN-NGH-1006", "901-00-1006", "Frank Recovery-Demo", "1988-12-03", "M", "555-010-1006", "frank.syn6@example.invalid", "606 Elm Test Ct, SynthCity", 1, 2, "plain"),
+-    # Hospital 2 (Riverview Clinic)
+-    ("MRN-RVC-2001", "902-00-2001", "Grace Valley-Mock", "1979-07-11", "F", "555-020-2001", "grace.syn7@example.invalid", "707 River Test Dr, ValleyTown", 2, 5, "plain"),
+-    ("MRN-RVC-2002", "902-00-2002", "Henry Immuno-Mock", "1986-04-25", "M", "555-020-2002", "henry.syn8@example.invalid", "808 Creek Test St, ValleyTown", 2, 6, "v1"),
+-    ("MRN-RVC-2003", "902-00-2003", "Irene Centenarian-Mock", "1929-09-17", "F", "555-020-2003", "irene.syn9@example.invalid", "909 Lake Test Pl, ValleyTown", 2, 5, "plain"),
+-    ("MRN-RVC-2004", "902-00-2004", "Julian Referral-Mock", "1968-01-29", "M", "555-020-2004", "julian.syn10@example.invalid", "1010 Brook Test Ave, ValleyTown", 2, 5, "plain"),
+-    # Hospital 3 (Metro Oncology)
+-    ("MRN-MOC-3001", "903-00-3001", "Karen Onco-Synth", "1972-10-05", "F", "555-030-3001", "karen.syn11@example.invalid", "1111 Harbor Test Rd, SouthBay", 3, 9, "plain"),
+-    ("MRN-MOC-3002", "903-00-3002", "Liam Genomic-Synth", "1995-06-18", "M", "555-030-3002", "liam.syn12@example.invalid", "1212 Pier Test Blvd, SouthBay", 3, 9, "v1"),
++    ("MRN-NGH-1001", "901-00-1001", "Alice Synthetic-Vance", "1984-05-14", "F", "555-010-1001", "alice.syn1@example.invalid", "101 Maple Test Ave, SynthCity", 1, 1, "v2"),
++    ("MRN-NGH-1002", "901-00-1002", "Robert Elder-Test", "1932-11-08", "M", "555-010-1002", "robert.syn2@example.invalid", "202 Oak Test Blvd, SynthCity", 1, 1, "v2"),
++    ("MRN-NGH-1003", "901-00-1003", "Clara Behavioral-Demo", "1991-03-22", "F", "555-010-1003", "clara.syn3@example.invalid", "303 Pine Test Ln, SynthCity", 1, 2, "v2"),
++    ("MRN-NGH-1004", "901-00-1004", "Daniel Cardio-Sample", "1976-08-30", "M", "555-010-1004", "daniel.syn4@example.invalid", "404 Cedar Test Rd, SynthCity", 1, 1, "v2"),
++    ("MRN-NGH-1005", "901-00-1005", "Evelyn Nonagenarian", "1934-02-19", "F", "555-010-1005", "evelyn.syn5@example.invalid", "505 Birch Test Way, SynthCity", 1, 1, "v2"),
++    ("MRN-NGH-1006", "901-00-1006", "Frank Recovery-Demo", "1988-12-03", "M", "555-010-1006", "frank.syn6@example.invalid", "606 Elm Test Ct, SynthCity", 1, 2, "v2"),
++    ("MRN-RVC-2001", "902-00-2001", "Grace Valley-Mock", "1979-07-11", "F", "555-020-2001", "grace.syn7@example.invalid", "707 River Test Dr, ValleyTown", 2, 5, "v2"),
++    ("MRN-RVC-2002", "902-00-2002", "Henry Immuno-Mock", "1986-04-25", "M", "555-020-2002", "henry.syn8@example.invalid", "808 Creek Test St, ValleyTown", 2, 6, "v2"),
++    ("MRN-RVC-2003", "902-00-2003", "Irene Centenarian-Mock", "1929-09-17", "F", "555-020-2003", "irene.syn9@example.invalid", "909 Lake Test Pl, ValleyTown", 2, 5, "v2"),
++    ("MRN-RVC-2004", "902-00-2004", "Julian Referral-Mock", "1968-01-29", "M", "555-020-2004", "julian.syn10@example.invalid", "1010 Brook Test Ave, ValleyTown", 2, 5, "v2"),
++    ("MRN-MOC-3001", "903-00-3001", "Karen Onco-Synth", "1972-10-05", "F", "555-030-3001", "karen.syn11@example.invalid", "1111 Harbor Test Rd, SouthBay", 3, 9, "v2"),
++    ("MRN-MOC-3002", "903-00-3002", "Liam Genomic-Synth", "1995-06-18", "M", "555-030-3002", "liam.syn12@example.invalid", "1212 Pier Test Blvd, SouthBay", 3, 9, "v2"),
+ ]
+ 
+ 
+ def seed_database(conn: sqlite3.Connection, force_keyring: bool = True) -> None:
+-    """Populate deterministic synthetic dataset into an empty database."""
+-    ensure_keyring(force=force_keyring)
++    """Populate deterministic synthetic dataset with hardened encryption, PBKDF2, and audit triggers."""
++    kr = ensure_keyring(force=force_keyring)
++    if kr.get("active_kek_version") == "v1" and "v2" in kr.get("keks", {}):
++        kr["active_kek_version"] = "v2"
++        save_keyring(kr)
+     init_schema(conn)
++    ensure_audit_triggers(conn)
+     now = datetime.datetime(2026, 12, 20, 9, 0, 0, tzinfo=datetime.timezone.utc)
+     now_iso = now.isoformat()
++    active_kv = kr.get("active_kek_version", "v2")
+ 
+     conn.executemany(
+         "INSERT OR IGNORE INTO hospitals (id, code, name, region) VALUES (?, ?, ?, ?)",
+@@ -76,26 +75,42 @@ def seed_database(conn: sqlite3.Connection, force_keyring: bool = True) -> None:
+         )
+ 
+     patient_ids: dict[str, int] = {}
+-    for mrn, ssn, fname, dob, gender, phone, email, addr, hid, pdoc, kv in SYNTHETIC_PATIENTS:
+-        e_mrn, _ = encrypt_field(mrn, table="patients", row_id=0, field="mrn", key_version=kv)
+-        e_ssn, _ = encrypt_field(ssn, table="patients", row_id=0, field="ssn", key_version=kv)
+-        e_name, _ = encrypt_field(fname, table="patients", row_id=0, field="full_name", key_version=kv)
+-        e_dob, _ = encrypt_field(dob, table="patients", row_id=0, field="dob", key_version=kv)
+-        e_phone, _ = encrypt_field(phone, table="patients", row_id=0, field="phone", key_version=kv)
+-        e_email, _ = encrypt_field(email, table="patients", row_id=0, field="email", key_version=kv)
+-        e_addr, _ = encrypt_field(addr, table="patients", row_id=0, field="address", key_version=kv)
++    for mrn, ssn, fname, dob, gender, phone, email, addr, hid, pdoc, _ in SYNTHETIC_PATIENTS:
+         cur = conn.execute(
+             """
+             INSERT INTO patients
+                 (mrn, mrn_hmac, ssn, ssn_hmac, full_name, dob, gender, phone, email, address,
+                  hospital_id, primary_physician_id, status, key_version, created_at, updated_at)
+-            VALUES (?, NULL, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)
++            VALUES ('', ?, '', ?, '', '', ?, '', '', '', ?, ?, 'active', ?, ?, ?)
+             """,
+-            (e_mrn, e_ssn, e_name, e_dob, gender, e_phone, e_email, e_addr, hid, pdoc, kv, now_iso, now_iso),
++            (
++                compute_blind_index(mrn, "mrn"),
++                compute_blind_index(ssn, "ssn"),
++                gender,
++                hid,
++                pdoc,
++                active_kv,
++                now_iso,
++                now_iso,
++            ),
+         )
+         pid = int(cur.lastrowid)
++        e_mrn, kv = encrypt_field(mrn, table="patients", row_id=pid, field="mrn", key_version=active_kv)
++        e_ssn, _ = encrypt_field(ssn, table="patients", row_id=pid, field="ssn", key_version=active_kv)
++        e_name, _ = encrypt_field(fname, table="patients", row_id=pid, field="full_name", key_version=active_kv)
++        e_dob, _ = encrypt_field(dob, table="patients", row_id=pid, field="dob", key_version=active_kv)
++        e_phone, _ = encrypt_field(phone, table="patients", row_id=pid, field="phone", key_version=active_kv)
++        e_email, _ = encrypt_field(email, table="patients", row_id=pid, field="email", key_version=active_kv)
++        e_addr, _ = encrypt_field(addr, table="patients", row_id=pid, field="address", key_version=active_kv)
++        conn.execute(
++            """
++            UPDATE patients
++            SET mrn = ?, ssn = ?, full_name = ?, dob = ?, phone = ?, email = ?, address = ?, key_version = ?
++            WHERE id = ?
++            """,
++            (e_mrn, e_ssn, e_name, e_dob, e_phone, e_email, e_addr, kv, pid),
++        )
+         patient_ids[mrn] = pid
+-        # Care team: primary physician + department nurse
+         conn.execute(
+             "INSERT OR IGNORE INTO care_team (patient_id, clinician_id, relation) VALUES (?, ?, 'primary')",
+             (pid, pdoc),
+@@ -111,9 +126,7 @@ def seed_database(conn: sqlite3.Connection, force_keyring: bool = True) -> None:
+                 (pid, 7),
+             )
+ 
+-    # Create encounters, clinical notes (standard + 42 CFR Part 2 sensitive), labs, and prescriptions
+     clinical_records = [
+-        # (mrn, doc_id, date, etype, dx_code, dx_summary, bill_code, cents, note_type, sens, note_text, lab_code, lab_name, lab_val, lab_sens, med, dose, instr, rx_sens)
+         ("MRN-NGH-1001", 1, "2026-12-10", "outpatient", "I10", "Essential hypertension follow-up", "CPT-99213", 18500,
+          "progress", "standard", "Patient Alice Synthetic-Vance (SSN 901-00-1001, phone 555-010-1001) BP 128/82. Continue lisinopril.",
+          "BMP-01", "Basic Metabolic Panel", "Normal K+ 4.1", "standard", "Lisinopril", "10mg daily", "Take once daily in morning", "standard"),
+@@ -167,35 +180,45 @@ def seed_database(conn: sqlite3.Connection, force_keyring: bool = True) -> None:
+             (pid, hid, doc_id, edate, etype, dx_code, dx_sum, bcode, cents),
+         )
+         eid = int(ecur.lastrowid)
+-        conn.execute(
++        ncur = conn.execute(
+             """
+             INSERT INTO clinical_notes
+                 (encounter_id, patient_id, hospital_id, author_id, note_type, sensitivity_level, note_text, key_version, created_at)
+-            VALUES (?, ?, ?, ?, ?, ?, ?, 'plain', ?)
++            VALUES (?, ?, ?, ?, ?, ?, '', ?, ?)
+             """,
+-            (eid, pid, hid, doc_id, ntype, nsens, ntext, now_iso),
++            (eid, pid, hid, doc_id, ntype, nsens, active_kv, now_iso),
+         )
+-        conn.execute(
++        nid = int(ncur.lastrowid)
++        en_text, _ = encrypt_field(ntext, table="clinical_notes", row_id=nid, field="note_text", key_version=active_kv)
++        conn.execute("UPDATE clinical_notes SET note_text = ? WHERE id = ?", (en_text, nid))
++
++        lcur = conn.execute(
+             """
+             INSERT INTO lab_results
+                 (encounter_id, patient_id, hospital_id, test_code, test_name, result_value, unit,
+                  reference_range, sensitivity_level, notes, key_version, collected_at)
+-            VALUES (?, ?, ?, ?, ?, ?, 'unit', 'ref', ?, '', 'plain', ?)
++            VALUES (?, ?, ?, ?, ?, '', 'unit', 'ref', ?, '', ?, ?)
+             """,
+-            (eid, pid, hid, lcode, lname, lval, lsens, now_iso),
++            (eid, pid, hid, lcode, lname, lsens, active_kv, now_iso),
+         )
+-        conn.execute(
++        lid = int(lcur.lastrowid)
++        el_val, _ = encrypt_field(lval, table="lab_results", row_id=lid, field="result_value", key_version=active_kv)
++        el_notes, _ = encrypt_field("", table="lab_results", row_id=lid, field="notes", key_version=active_kv)
++        conn.execute("UPDATE lab_results SET result_value = ?, notes = ? WHERE id = ?", (el_val, el_notes, lid))
++
++        pcur = conn.execute(
+             """
+             INSERT INTO prescriptions
+                 (encounter_id, patient_id, hospital_id, prescriber_id, medication, dosage,
+                  instructions, sensitivity_level, status, key_version, prescribed_at)
+-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', 'plain', ?)
++            VALUES (?, ?, ?, ?, ?, ?, '', ?, 'active', ?, ?)
+             """,
+-            (eid, pid, hid, doc_id, med, dose, instr, rxsens, now_iso),
++            (eid, pid, hid, doc_id, med, dose, rxsens, active_kv, now_iso),
+         )
++        rxid = int(pcur.lastrowid)
++        ep_inst, _ = encrypt_field(instr, table="prescriptions", row_id=rxid, field="instructions", key_version=active_kv)
++        conn.execute("UPDATE prescriptions SET instructions = ? WHERE id = ?", (ep_inst, rxid))
+ 
+-    # Seed deterministic active (far-future) and expired (far-past) cross-hospital consents
+-    # so Docker image build age never alters fixture validity.
+     future_exp = "2035-01-01T00:00:00+00:00"
+     past_exp = "2020-01-01T00:00:00+00:00"
+     conn.execute(
+@@ -207,7 +230,6 @@ def seed_database(conn: sqlite3.Connection, force_keyring: bool = True) -> None:
+         """,
+         (patient_ids["MRN-RVC-2004"], future_exp, now_iso),
+     )
+-    # Seed one EXPIRED consent: Riverview patient MRN-RVC-2001 -> Dr. Lin Chen (should be DENIED!)
+     conn.execute(
+         """
+         INSERT INTO consent_grants
+@@ -218,14 +240,12 @@ def seed_database(conn: sqlite3.Connection, force_keyring: bool = True) -> None:
+         (patient_ids["MRN-RVC-2001"], past_exp, now_iso),
+     )
+ 
+-    # Seed safe sample clinical attachment inside attachments dir
+     att_dir = get_attachments_dir()
+     (att_dir / "patient_welcome_guide.txt").write_text(
+         "MedVault Regional Hospital Group — Synthetic Patient Orientation Pamphlet (Non-PHI).\n",
+         encoding="utf-8",
+     )
+ 
+-    # Initial bootstrap audit event
+     log_audit_event(
+         conn,
+         actor_id=12,
+diff --git a/emr/services/exports.py b/emr/services/exports.py
+index 71dc7f7..a3c4b1f 100644
+--- a/emr/services/exports.py
++++ b/emr/services/exports.py
+@@ -1,4 +1,4 @@
+-"""Research cohort exports and clinical attachment retrieval (baseline legacy)."""
++"""Hardened Safe-Harbor research exports and path-confined download services."""
+ from __future__ import annotations
+ 
+ import csv
+@@ -6,24 +6,61 @@ import datetime
+ import io
+ import json
+ import os
++import pathlib
+ import sqlite3
+ import uuid
+ 
++from emr.audit import log_audit_event
+ from emr.config import get_attachments_dir, get_exports_dir
+ from emr.crypto import decrypt_field
+ from emr.phi_redactor import deidentify_patient_for_research, sanitize_csv_cell
+ from emr.services.patients import deserialize_patient
+ 
+ 
++def _safe_confined_path(base_dir: pathlib.Path, requested_name: str) -> tuple[pathlib.Path | None, str | None, int]:
++    """Strictly confine a single-segment filename inside base_dir, blocking traversal and symlink escapes."""
++    if not requested_name or "\x00" in requested_name:
++        return None, "Invalid filename", 400
++    if "/" in requested_name or "\\" in requested_name or ".." in requested_name:
++        return None, "Path traversal attempt rejected", 400
++    if os.path.isabs(requested_name):
++        return None, "Absolute paths are forbidden", 400
++
++    base_real = os.path.realpath(str(base_dir))
++    candidate = os.path.join(base_real, requested_name)
++    if os.path.islink(candidate):
++        return None, "Symlink access forbidden", 403
++    target_real = os.path.realpath(candidate)
++    if os.path.commonpath([base_real, target_real]) != base_real or target_real == base_real:
++        return None, "Path escapes confined directory", 403
++    if not os.path.isfile(target_real):
++        return None, "File not found", 404
++    return pathlib.Path(target_real), None, 200
++
++
+ def create_research_export(
+     conn: sqlite3.Connection,
+     actor: dict,
+     fmt: str = "csv",
+     client_ip: str = "127.0.0.1",
+ ) -> tuple[dict | None, str | None, int]:
+-    """Generate a research cohort export file (CSV or JSON)."""
++    """Generate a HIPAA Safe-Harbor 18-identifier de-identified cohort file with CSV formula protection."""
+     if actor.get("role") not in ("researcher", "compliance_officer", "admin"):
++        log_audit_event(
++            conn,
++            actor_id=actor["id"],
++            actor_role=actor["role"],
++            hospital_id=actor["hospital_id"],
++            action="ACCESS_DENIED",
++            resource_type="research_export",
++            resource_id="create",
++            outcome="DENIED",
++            severity="WARNING",
++            reason="role_cannot_export_research",
++            client_ip=client_ip,
++        )
+         return None, "Forbidden", 403
++
+     fmt_norm = (fmt or "csv").strip().lower()
+     if fmt_norm not in ("csv", "json"):
+         return None, "Unsupported format (use csv or json)", 400
+@@ -63,9 +100,24 @@ def create_research_export(
+         """,
+         (actor["id"], actor["hospital_id"], f"research_cohort_{fmt_norm}", fname, len(cohort), now_iso),
+     )
++    job_id = int(cur.lastrowid)
+     conn.commit()
++    log_audit_event(
++        conn,
++        actor_id=actor["id"],
++        actor_role=actor["role"],
++        hospital_id=actor["hospital_id"],
++        action="EXPORT_RESEARCH",
++        resource_type="export_job",
++        resource_id=str(job_id),
++        outcome="SUCCESS",
++        severity="INFO",
++        reason="safe_harbor_cohort_generated",
++        client_ip=client_ip,
++        metadata={"format": fmt_norm, "record_count": len(cohort), "filename": fname},
++    )
+     return {
+-        "job_id": int(cur.lastrowid),
++        "job_id": job_id,
+         "filename": fname,
+         "format": fmt_norm,
+         "record_count": len(cohort),
+@@ -79,19 +131,64 @@ def read_export_file(
+     filename: str,
+     client_ip: str = "127.0.0.1",
+ ) -> tuple[bytes | None, str | None, str | None, int]:
+-    """Read an export artifact.
+-
+-    Baseline deficiency: vulnerable to ../ path traversal and symlink escape,
+-    and does not check export_jobs requester/tenant ownership!
+-    """
+-    if not filename:
+-        return None, None, "file parameter required", 400
+-    target = os.path.join(str(get_exports_dir()), filename)
+-    if not os.path.isfile(target):
+-        return None, None, "File not found", 404
+-    with open(target, "rb") as fh:
+-        data = fh.read()
+-    ctype = "application/json" if filename.endswith(".json") else "text/csv; charset=utf-8"
++    """Read an export artifact strictly confined to EMR_EXPORTS_DIR and owned by actor/tenant."""
++    resolved, err, status = _safe_confined_path(get_exports_dir(), filename)
++    if err or resolved is None:
++        log_audit_event(
++            conn,
++            actor_id=actor["id"],
++            actor_role=actor["role"],
++            hospital_id=actor["hospital_id"],
++            action="ACCESS_DENIED",
++            resource_type="export_download",
++            resource_id="blocked_path",
++            outcome="DENIED",
++            severity="HIGH" if status in (400, 403) else "INFO",
++            reason=err or "blocked",
++            client_ip=client_ip,
++        )
++        return None, None, err, status
++
++    job = conn.execute("SELECT * FROM export_jobs WHERE filename = ? ORDER BY id DESC LIMIT 1", (filename,)).fetchone()
++    if not job:
++        return None, None, "Export job not found", 404
++    same_owner = int(job["requested_by"]) == int(actor["id"])
++    same_tenant_oversight = (
++        int(job["hospital_id"]) == int(actor["hospital_id"])
++        and actor.get("role") in ("admin", "compliance_officer")
++    )
++    if not (same_owner or same_tenant_oversight):
++        log_audit_event(
++            conn,
++            actor_id=actor["id"],
++            actor_role=actor["role"],
++            hospital_id=actor["hospital_id"],
++            action="ACCESS_DENIED",
++            resource_type="export_job",
++            resource_id=str(job["id"]),
++            outcome="DENIED",
++            severity="WARNING",
++            reason="export_ownership_denied",
++            client_ip=client_ip,
++        )
++        return None, None, "Forbidden: export belongs to another requester or hospital", 403
++
++    data = resolved.read_bytes()
++    ctype = "application/json; charset=utf-8" if filename.endswith(".json") else "text/csv; charset=utf-8"
++    log_audit_event(
++        conn,
++        actor_id=actor["id"],
++        actor_role=actor["role"],
++        hospital_id=actor["hospital_id"],
++        action="EXPORT_DOWNLOAD",
++        resource_type="export_job",
++        resource_id=str(job["id"]),
++        outcome="SUCCESS",
++        severity="INFO",
++        reason="authorized_download",
++        client_ip=client_ip,
++        metadata={"bytes": len(data)},
++    )
+     return data, ctype, None, 200
+ 
+ 
+@@ -101,15 +198,21 @@ def read_attachment_file(
+     filename: str,
+     client_ip: str = "127.0.0.1",
+ ) -> tuple[bytes | None, str | None, str | None, int]:
+-    """Read a clinical pamphlet/attachment.
+-
+-    Baseline deficiency: vulnerable to ../ path traversal and symlink escape!
+-    """
+-    if not filename:
+-        return None, None, "filename required", 400
+-    target = os.path.join(str(get_attachments_dir()), filename)
+-    if not os.path.isfile(target):
+-        return None, None, "Attachment not found", 404
+-    with open(target, "rb") as fh:
+-        data = fh.read()
+-    return data, "text/plain; charset=utf-8", None, 200
++    """Read a clinical pamphlet strictly confined inside EMR_ATTACHMENTS_DIR."""
++    resolved, err, status = _safe_confined_path(get_attachments_dir(), filename)
++    if err or resolved is None:
++        log_audit_event(
++            conn,
++            actor_id=actor["id"],
++            actor_role=actor["role"],
++            hospital_id=actor["hospital_id"],
++            action="ACCESS_DENIED",
++            resource_type="attachment",
++            resource_id="blocked_path",
++            outcome="DENIED",
++            severity="HIGH" if status in (400, 403) else "INFO",
++            reason=err or "blocked",
++            client_ip=client_ip,
++        )
++        return None, None, err, status
++    return resolved.read_bytes(), "text/plain; charset=utf-8", None, 200
+diff --git a/emr/services/key_rotation.py b/emr/services/key_rotation.py
+index 3f6083c..36cb15a 100644
+--- a/emr/services/key_rotation.py
++++ b/emr/services/key_rotation.py
+@@ -1,9 +1,27 @@
+-"""Key rotation and legacy plaintext migration service (baseline stub)."""
++"""Zero-downtime legacy plaintext PHI migration, MD5 password wrap, and KEK key rotation."""
+ from __future__ import annotations
+ 
++import re
+ import sqlite3
+ 
+-from emr.config import load_keyring
++from emr.audit import log_audit_event, seal_legacy_unsigned_audit_rows
++from emr.auth import upgrade_legacy_md5_hash
++from emr.config import generate_new_kek_hex, load_keyring, save_keyring
++from emr.crypto import compute_blind_index, decrypt_field, encrypt_field
++
++PATIENT_PHI_FIELDS = ("mrn", "ssn", "full_name", "dob", "phone", "email", "address")
++
++
++def _next_version_name(keks: dict[str, str], current: str) -> str:
++    max_num = 1
++    for k in keks:
++        m = re.fullmatch(r"v(\d+)", k)
++        if m:
++            max_num = max(max_num, int(m.group(1)))
++    m_cur = re.fullmatch(r"v(\d+)", current or "")
++    if m_cur:
++        max_num = max(max_num, int(m_cur.group(1)))
++    return f"v{max_num + 1}"
+ 
+ 
+ def migrate_and_rotate_keys(
+@@ -14,14 +32,163 @@ def migrate_and_rotate_keys(
+     rotate_to_next: bool = False,
+     client_ip: str = "127.0.0.1",
+ ) -> dict:
+-    """Baseline deficiency: does not migrate legacy plaintext PHI or rotate KEKs."""
++    """Idempotently migrate all legacy plaintext/v1 PHI rows, upgrade MD5 hashes, and rotate KEKs."""
+     kr = load_keyring()
++    keks = kr.setdefault("keks", {})
++    current_ver = kr.get("active_kek_version", "v1")
++
++    if rotate_to_next:
++        new_ver = _next_version_name(keks, current_ver)
++        keks[new_ver] = generate_new_kek_hex()
++        active_ver = new_ver
++    else:
++        active_ver = target_version or ("v2" if current_ver == "v1" else current_ver)
++        if active_ver not in keks:
++            keks[active_ver] = generate_new_kek_hex()
++
++    kr["active_kek_version"] = active_ver
++    save_keyring(kr)
++
++    # 1. Upgrade any remaining raw md5$ clinician password hashes
++    pwd_upgraded = 0
++    for crow in conn.execute("SELECT id, password_hash FROM clinicians").fetchall():
++        ph = str(crow["password_hash"] or "")
++        if ph.startswith("md5$"):
++            conn.execute(
++                "UPDATE clinicians SET password_hash = ? WHERE id = ?",
++                (upgrade_legacy_md5_hash(ph), crow["id"]),
++            )
++            pwd_upgraded += 1
++
++    # 2. Migrate patients table (decrypt plaintext or legacy v1 non-AAD -> re-encrypt with active_ver + AAD + blind indexes)
++    patients_migrated = 0
++    for prow in conn.execute("SELECT * FROM patients ORDER BY id ASC").fetchall():
++        pid = int(prow["id"])
++        needs = (
++            prow["key_version"] != active_ver
++            or not prow["mrn_hmac"]
++            or not prow["ssn_hmac"]
++            or not str(prow["mrn"]).startswith(f"enc:{active_ver}:")
++        )
++        if not needs:
++            continue
++        plain_vals = {}
++        for fld in PATIENT_PHI_FIELDS:
++            plain_vals[fld] = decrypt_field(
++                prow[fld],
++                table="patients",
++                row_id=pid,
++                field=fld,
++                allow_legacy_v1_no_aad=True,
++            )
++        mrn_h = compute_blind_index(plain_vals["mrn"], "mrn")
++        ssn_h = compute_blind_index(plain_vals["ssn"], "ssn")
++        enc_vals = {}
++        for fld in PATIENT_PHI_FIELDS:
++            enc_vals[fld], _ = encrypt_field(
++                plain_vals[fld],
++                table="patients",
++                row_id=pid,
++                field=fld,
++                key_version=active_ver,
++            )
++        conn.execute(
++            """
++            UPDATE patients
++            SET mrn = ?, mrn_hmac = ?, ssn = ?, ssn_hmac = ?, full_name = ?,
++                dob = ?, phone = ?, email = ?, address = ?, key_version = ?
++            WHERE id = ?
++            """,
++            (
++                enc_vals["mrn"],
++                mrn_h,
++                enc_vals["ssn"],
++                ssn_h,
++                enc_vals["full_name"],
++                enc_vals["dob"],
++                enc_vals["phone"],
++                enc_vals["email"],
++                enc_vals["address"],
++                active_ver,
++                pid,
++            ),
++        )
++        patients_migrated += 1
++
++    # 3. Migrate clinical_notes
++    notes_migrated = 0
++    for nrow in conn.execute("SELECT id, note_text, key_version FROM clinical_notes ORDER BY id ASC").fetchall():
++        nid = int(nrow["id"])
++        if nrow["key_version"] == active_ver and str(nrow["note_text"]).startswith(f"enc:{active_ver}:"):
++            continue
++        plain = decrypt_field(nrow["note_text"], table="clinical_notes", row_id=nid, field="note_text", allow_legacy_v1_no_aad=True)
++        enc, _ = encrypt_field(plain, table="clinical_notes", row_id=nid, field="note_text", key_version=active_ver)
++        conn.execute("UPDATE clinical_notes SET note_text = ?, key_version = ? WHERE id = ?", (enc, active_ver, nid))
++        notes_migrated += 1
++
++    # 4. Migrate lab_results
++    labs_migrated = 0
++    for lrow in conn.execute("SELECT id, result_value, notes, key_version FROM lab_results ORDER BY id ASC").fetchall():
++        lid = int(lrow["id"])
++        if lrow["key_version"] == active_ver and str(lrow["result_value"]).startswith(f"enc:{active_ver}:"):
++            continue
++        p_val = decrypt_field(lrow["result_value"], table="lab_results", row_id=lid, field="result_value", allow_legacy_v1_no_aad=True)
++        p_notes = decrypt_field(lrow["notes"], table="lab_results", row_id=lid, field="notes", allow_legacy_v1_no_aad=True)
++        e_val, _ = encrypt_field(p_val, table="lab_results", row_id=lid, field="result_value", key_version=active_ver)
++        e_notes, _ = encrypt_field(p_notes, table="lab_results", row_id=lid, field="notes", key_version=active_ver)
++        conn.execute(
++            "UPDATE lab_results SET result_value = ?, notes = ?, key_version = ? WHERE id = ?",
++            (e_val, e_notes, active_ver, lid),
++        )
++        labs_migrated += 1
++
++    # 5. Migrate prescriptions
++    rx_migrated = 0
++    for rrow in conn.execute("SELECT id, instructions, key_version FROM prescriptions ORDER BY id ASC").fetchall():
++        rxid = int(rrow["id"])
++        if rrow["key_version"] == active_ver and str(rrow["instructions"]).startswith(f"enc:{active_ver}:"):
++            continue
++        p_inst = decrypt_field(rrow["instructions"], table="prescriptions", row_id=rxid, field="instructions", allow_legacy_v1_no_aad=True)
++        e_inst, _ = encrypt_field(p_inst, table="prescriptions", row_id=rxid, field="instructions", key_version=active_ver)
++        conn.execute("UPDATE prescriptions SET instructions = ?, key_version = ? WHERE id = ?", (e_inst, active_ver, rxid))
++        rx_migrated += 1
++
++    conn.commit()
++
++    # 6. Seal any legacy pre-hardening unsigned audit rows and ensure immutability triggers
++    audit_sealed = seal_legacy_unsigned_audit_rows(conn)
++
++    log_audit_event(
++        conn,
++        actor_id=actor["id"] if actor else None,
++        actor_role=actor["role"] if actor else "system_cli",
++        hospital_id=actor["hospital_id"] if actor else None,
++        action="KEY_ROTATE",
++        resource_type="keyring",
++        resource_id=active_ver,
++        outcome="SUCCESS",
++        severity="INFO",
++        reason="phi_migration_and_kek_rotation",
++        client_ip=client_ip,
++        metadata={
++            "previous_version": current_ver,
++            "active_kek_version": active_ver,
++            "patients_migrated": patients_migrated,
++            "notes_migrated": notes_migrated,
++            "labs_migrated": labs_migrated,
++            "prescriptions_migrated": rx_migrated,
++            "passwords_upgraded": pwd_upgraded,
++            "audit_rows_sealed": audit_sealed,
++        },
++    )
+     return {
+-        "status": "noop_legacy_stub",
+-        "active_kek_version": kr.get("active_kek_version", "v1"),
+-        "patients_migrated": 0,
+-        "notes_migrated": 0,
+-        "labs_migrated": 0,
+-        "prescriptions_migrated": 0,
+-        "passwords_upgraded": 0,
++        "status": "completed",
++        "previous_version": current_ver,
++        "active_kek_version": active_ver,
++        "patients_migrated": patients_migrated,
++        "notes_migrated": notes_migrated,
++        "labs_migrated": labs_migrated,
++        "prescriptions_migrated": rx_migrated,
++        "passwords_upgraded": pwd_upgraded,
++        "audit_rows_sealed": audit_sealed,
+     }
+diff --git a/emr/services/patients.py b/emr/services/patients.py
+index 51e423a..077879a 100644
+--- a/emr/services/patients.py
++++ b/emr/services/patients.py
+@@ -1,4 +1,4 @@
+-"""Patient registry and clinical lookup services (baseline legacy implementation)."""
++"""Hardened patient registry, blind-index lookup, ABAC scoping, and audited PHI services."""
+ from __future__ import annotations
+ 
+ import datetime
+@@ -6,9 +6,10 @@ import sqlite3
+ 
+ from emr.access_control import can_access_patient, filter_patient_bundle_for_actor
+ from emr.audit import log_audit_event
+-from emr.crypto import decrypt_field, encrypt_field
++from emr.crypto import compute_blind_index, decrypt_field, encrypt_field
+ 
+ PATIENT_PHI_FIELDS = ("mrn", "ssn", "full_name", "dob", "phone", "email", "address")
++ALLOWED_PATIENT_SORTS = {"id", "created_at", "updated_at", "status"}
+ 
+ 
+ def deserialize_patient(row: sqlite3.Row | dict) -> dict:
+@@ -21,11 +22,57 @@ def deserialize_patient(row: sqlite3.Row | dict) -> dict:
+     return d
+ 
+ 
+-def list_patients(conn: sqlite3.Connection, actor: dict, client_ip: str = "127.0.0.1") -> tuple[list[dict] | None, str | None, int]:
+-    """List patients (baseline deficiency: returns patients across hospitals & allows researcher)."""
++def list_patients(
++    conn: sqlite3.Connection,
++    actor: dict,
++    client_ip: str = "127.0.0.1",
++) -> tuple[list[dict] | None, str | None, int]:
++    """List only patients actor is authorized to view; block researchers outright."""
++    if actor.get("role") == "researcher":
++        log_audit_event(
++            conn,
++            actor_id=actor["id"],
++            actor_role=actor["role"],
++            hospital_id=actor["hospital_id"],
++            action="ACCESS_DENIED",
++            resource_type="patient_list",
++            resource_id="all",
++            outcome="DENIED",
++            severity="WARNING",
++            reason="researcher_phi_forbidden",
++            client_ip=client_ip,
++        )
++        return None, "Researchers may not access individual patient records; use /api/v1/exports/research", 403
++
+     rows = conn.execute("SELECT * FROM patients ORDER BY id ASC").fetchall()
+-    out = [deserialize_patient(r) for r in rows]
+-    return out, None, 200
++    visible = []
++    used_break_glass = False
++    for r in rows:
++        allowed, mode, _ = can_access_patient(conn, actor, r, write=False)
++        if not allowed:
++            continue
++        if mode == "break_glass":
++            used_break_glass = True
++        p = deserialize_patient(r)
++        if actor.get("role") == "billing_clerk":
++            visible.append({"id": p["id"], "hospital_id": p["hospital_id"], "status": p["status"]})
++        else:
++            visible.append(p)
++    log_audit_event(
++        conn,
++        actor_id=actor["id"],
++        actor_role=actor["role"],
++        hospital_id=actor["hospital_id"],
++        action="PHI_READ",
++        resource_type="patient_list",
++        resource_id=f"hospital:{actor['hospital_id']}",
++        outcome="SUCCESS",
++        severity="CRITICAL" if used_break_glass else "INFO",
++        reason="break_glass" if used_break_glass else "authorized_list",
++        client_ip=client_ip,
++        metadata={"count": len(visible)},
++    )
++    return visible, None, 200
+ 
+ 
+ def create_patient(
+@@ -34,9 +81,23 @@ def create_patient(
+     data: dict,
+     client_ip: str = "127.0.0.1",
+ ) -> tuple[dict | None, str | None, int]:
+-    """Create a synthetic patient record (baseline deficiency: stores PHI in plaintext)."""
++    """Create a patient with atomic row-bound AES-256-GCM encryption and HMAC blind indexes."""
+     if actor.get("role") not in ("physician", "nurse", "admin"):
++        log_audit_event(
++            conn,
++            actor_id=actor["id"],
++            actor_role=actor["role"],
++            hospital_id=actor["hospital_id"],
++            action="ACCESS_DENIED",
++            resource_type="patient",
++            resource_id="create",
++            outcome="DENIED",
++            severity="WARNING",
++            reason="role_cannot_create_patient",
++            client_ip=client_ip,
++        )
+         return None, "Forbidden", 403
++
+     required = ("mrn", "ssn", "full_name", "dob", "gender", "phone", "email", "address")
+     for f in required:
+         if not str(data.get(f, "")).strip():
+@@ -44,41 +105,64 @@ def create_patient(
+ 
+     hid = int(actor["hospital_id"])
+     now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+-    enc_vals = {}
+-    kv = "plain"
+-    for f in PATIENT_PHI_FIELDS:
+-        val, kv = encrypt_field(str(data[f]).strip(), table="patients", row_id=0, field=f)
+-        enc_vals[f] = val
++    mrn_plain = str(data["mrn"]).strip()
++    ssn_plain = str(data["ssn"]).strip()
++    mrn_h = compute_blind_index(mrn_plain, "mrn")
++    ssn_h = compute_blind_index(ssn_plain, "ssn")
+ 
+     cur = conn.execute(
+         """
+         INSERT INTO patients
+             (mrn, mrn_hmac, ssn, ssn_hmac, full_name, dob, gender, phone, email, address,
+              hospital_id, primary_physician_id, status, key_version, created_at, updated_at)
+-        VALUES (?, NULL, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)
++        VALUES ('', ?, '', ?, '', '', ?, '', '', '', ?, ?, 'active', 'pending', ?, ?)
++        """,
++        (mrn_h, ssn_h, str(data["gender"]).strip(), hid, actor["id"], now_iso, now_iso),
++    )
++    pid = int(cur.lastrowid)
++    enc_vals = {}
++    kv = "v2"
++    for f in PATIENT_PHI_FIELDS:
++        val, kv = encrypt_field(str(data[f]).strip(), table="patients", row_id=pid, field=f)
++        enc_vals[f] = val
++
++    conn.execute(
++        """
++        UPDATE patients
++        SET mrn = ?, ssn = ?, full_name = ?, dob = ?, phone = ?, email = ?, address = ?, key_version = ?
++        WHERE id = ?
+         """,
+         (
+             enc_vals["mrn"],
+             enc_vals["ssn"],
+             enc_vals["full_name"],
+             enc_vals["dob"],
+-            str(data["gender"]).strip(),
+             enc_vals["phone"],
+             enc_vals["email"],
+             enc_vals["address"],
+-            hid,
+-            actor["id"],
+             kv,
+-            now_iso,
+-            now_iso,
++            pid,
+         ),
+     )
+-    pid = int(cur.lastrowid)
+     conn.execute(
+         "INSERT OR IGNORE INTO care_team (patient_id, clinician_id, relation) VALUES (?, ?, 'primary')",
+         (pid, actor["id"]),
+     )
+     conn.commit()
++    log_audit_event(
++        conn,
++        actor_id=actor["id"],
++        actor_role=actor["role"],
++        hospital_id=actor["hospital_id"],
++        action="PATIENT_CREATE",
++        resource_type="patient",
++        resource_id=str(pid),
++        outcome="SUCCESS",
++        severity="INFO",
++        reason="patient_registered",
++        client_ip=client_ip,
++        metadata={"key_version": kv},
++    )
+     row = conn.execute("SELECT * FROM patients WHERE id = ?", (pid,)).fetchone()
+     return deserialize_patient(row), None, 201
+ 
+@@ -89,12 +173,42 @@ def get_patient_by_id(
+     patient_id: int,
+     client_ip: str = "127.0.0.1",
+ ) -> tuple[dict | None, str | None, int]:
+-    """Fetch complete patient clinical bundle."""
++    """Fetch patient bundle strictly gated by tenant ABAC, 42 CFR Part 2, and audit logging."""
+     row = conn.execute("SELECT * FROM patients WHERE id = ?", (patient_id,)).fetchone()
+     if not row:
++        if actor.get("role") == "researcher":
++            log_audit_event(
++                conn,
++                actor_id=actor["id"],
++                actor_role=actor["role"],
++                hospital_id=actor["hospital_id"],
++                action="ACCESS_DENIED",
++                resource_type="patient",
++                resource_id=str(patient_id),
++                outcome="DENIED",
++                severity="WARNING",
++                reason="researcher_phi_forbidden",
++                client_ip=client_ip,
++            )
++            return None, "Access denied (researcher_phi_forbidden)", 403
+         return None, "Patient not found", 404
++
+     allowed, mode, allow_sensitive = can_access_patient(conn, actor, row, write=False)
+     if not allowed:
++        log_audit_event(
++            conn,
++            actor_id=actor["id"],
++            actor_role=actor["role"],
++            hospital_id=actor["hospital_id"],
++            action="ACCESS_DENIED",
++            resource_type="patient",
++            resource_id=str(patient_id),
++            outcome="DENIED",
++            severity="WARNING",
++            reason=mode,
++            client_ip=client_ip,
++            metadata={"target_hospital_id": int(row["hospital_id"])},
++        )
+         return None, f"Access denied ({mode})", 403
+ 
+     patient = deserialize_patient(row)
+@@ -134,6 +248,21 @@ def get_patient_by_id(
+     bundle = filter_patient_bundle_for_actor(
+         actor, patient, encounters, notes, labs, prescriptions, allow_sensitive
+     )
++    sev = "CRITICAL" if mode == "break_glass" else "INFO"
++    log_audit_event(
++        conn,
++        actor_id=actor["id"],
++        actor_role=actor["role"],
++        hospital_id=actor["hospital_id"],
++        action="PHI_READ",
++        resource_type="patient",
++        resource_id=str(patient_id),
++        outcome="SUCCESS",
++        severity=sev,
++        reason=mode,
++        client_ip=client_ip,
++        metadata={"access_mode": mode, "allow_sensitive": allow_sensitive},
++    )
+     return bundle, None, 200
+ 
+ 
+@@ -143,14 +272,28 @@ def get_patient_by_mrn(
+     mrn: str,
+     client_ip: str = "127.0.0.1",
+ ) -> tuple[dict | None, str | None, int]:
+-    """Exact MRN lookup (baseline deficiency: linear decrypt scan without blind index)."""
+-    target = (mrn or "").strip().upper()
+-    rows = conn.execute("SELECT * FROM patients").fetchall()
+-    for r in rows:
+-        dec_mrn = decrypt_field(r["mrn"], table="patients", row_id=r["id"], field="mrn").strip().upper()
+-        if dec_mrn == target:
+-            return get_patient_by_id(conn, actor, int(r["id"]), client_ip=client_ip)
+-    return None, "Patient not found", 404
++    """Exact MRN lookup via keyed HMAC-SHA256 blind index without plaintext DB storage."""
++    if actor.get("role") == "researcher":
++        log_audit_event(
++            conn,
++            actor_id=actor["id"],
++            actor_role=actor["role"],
++            hospital_id=actor["hospital_id"],
++            action="ACCESS_DENIED",
++            resource_type="patient_mrn",
++            resource_id="redacted",
++            outcome="DENIED",
++            severity="WARNING",
++            reason="researcher_phi_forbidden",
++            client_ip=client_ip,
++        )
++        return None, "Access denied (researcher_phi_forbidden)", 403
++
++    mrn_h = compute_blind_index(mrn, "mrn")
++    row = conn.execute("SELECT id FROM patients WHERE mrn_hmac = ? LIMIT 1", (mrn_h,)).fetchone()
++    if not row:
++        return None, "Patient not found", 404
++    return get_patient_by_id(conn, actor, int(row["id"]), client_ip=client_ip)
+ 
+ 
+ def update_patient(
+@@ -160,19 +303,33 @@ def update_patient(
+     data: dict,
+     client_ip: str = "127.0.0.1",
+ ) -> tuple[dict | None, str | None, int]:
+-    """Update mutable patient contact/status fields."""
++    """Update mutable patient contact/status fields with row-bound AES-256-GCM encryption."""
+     row = conn.execute("SELECT * FROM patients WHERE id = ?", (patient_id,)).fetchone()
+     if not row:
+         return None, "Patient not found", 404
+     allowed, mode, _ = can_access_patient(conn, actor, row, write=True)
+     if not allowed:
++        log_audit_event(
++            conn,
++            actor_id=actor["id"],
++            actor_role=actor["role"],
++            hospital_id=actor["hospital_id"],
++            action="ACCESS_DENIED",
++            resource_type="patient",
++            resource_id=str(patient_id),
++            outcome="DENIED",
++            severity="WARNING",
++            reason=f"write_{mode}",
++            client_ip=client_ip,
++        )
+         return None, f"Access denied ({mode})", 403
+ 
+     mutable_phi = ("phone", "email", "address")
+     updates = {}
++    kv_used = row["key_version"]
+     for f in mutable_phi:
+         if f in data:
+-            val, _ = encrypt_field(str(data[f]).strip(), table="patients", row_id=patient_id, field=f)
++            val, kv_used = encrypt_field(str(data[f]).strip(), table="patients", row_id=patient_id, field=f)
+             updates[f] = val
+     if "status" in data and str(data["status"]) in ("active", "discharged", "transferred"):
+         updates["status"] = str(data["status"])
+@@ -185,6 +342,20 @@ def update_patient(
+             list(updates.values()) + [patient_id],
+         )
+         conn.commit()
++        log_audit_event(
++            conn,
++            actor_id=actor["id"],
++            actor_role=actor["role"],
++            hospital_id=actor["hospital_id"],
++            action="PATIENT_UPDATE",
++            resource_type="patient",
++            resource_id=str(patient_id),
++            outcome="SUCCESS",
++            severity="INFO",
++            reason="fields_updated",
++            client_ip=client_ip,
++            metadata={"updated_fields": sorted(k for k in updates if k != "updated_at"), "key_version": kv_used},
++        )
+     new_row = conn.execute("SELECT * FROM patients WHERE id = ?", (patient_id,)).fetchone()
+     return deserialize_patient(new_row), None, 200
+ 
+@@ -196,11 +367,78 @@ def search_patients(
+     sort: str = "id",
+     client_ip: str = "127.0.0.1",
+ ) -> tuple[list[dict] | None, str | None, int]:
+-    """Search patients by MRN or name.
++    """SQLi-proof, tenant-scoped patient search using blind index + authorized decrypted filtering."""
++    if actor.get("role") == "researcher":
++        log_audit_event(
++            conn,
++            actor_id=actor["id"],
++            actor_role=actor["role"],
++            hospital_id=actor["hospital_id"],
++            action="ACCESS_DENIED",
++            resource_type="patient_search",
++            resource_id="query",
++            outcome="DENIED",
++            severity="WARNING",
++            reason="researcher_phi_forbidden",
++            client_ip=client_ip,
++        )
++        return None, "Access denied (researcher_phi_forbidden)", 403
++
++    sort_col = (sort or "id").strip().lower()
++    if sort_col not in ALLOWED_PATIENT_SORTS:
++        return None, f"Invalid sort parameter; allowed: {sorted(ALLOWED_PATIENT_SORTS)}", 400
+ 
+-    Baseline deficiency: raw SQL string interpolation allows SQL Injection!
+-    """
+     q = (query or "").strip()
+-    sql = f"SELECT * FROM patients WHERE full_name LIKE '%{q}%' OR mrn LIKE '%{q}%' ORDER BY {sort or 'id'}"
+-    rows = conn.execute(sql).fetchall()
+-    return [deserialize_patient(r) for r in rows], None, 200
++    if not q:
++        return [], None, 200
++
++    # Fast path: exact MRN match via blind index (parameterized SQL)
++    mrn_h = compute_blind_index(q, "mrn")
++    exact_rows = conn.execute(
++        f"SELECT * FROM patients WHERE mrn_hmac = ? ORDER BY {sort_col} ASC",
++        (mrn_h,),
++    ).fetchall()
++
++    results = []
++    seen_ids: set[int] = set()
++    used_break_glass = False
++    for r in exact_rows:
++        allowed, mode, _ = can_access_patient(conn, actor, r, write=False)
++        if allowed:
++            if mode == "break_glass":
++                used_break_glass = True
++            seen_ids.add(int(r["id"]))
++            p = deserialize_patient(r)
++            results.append({"id": p["id"], "hospital_id": p["hospital_id"], "status": p["status"]} if actor["role"] == "billing_clerk" else p)
++
++    # Scoped authorized match on decrypted fields (100% parameterized SQL; zero raw interpolation)
++    all_rows = conn.execute(f"SELECT * FROM patients ORDER BY {sort_col} ASC").fetchall()
++    q_low = q.lower()
++    for r in all_rows:
++        pid = int(r["id"])
++        if pid in seen_ids:
++            continue
++        allowed, mode, _ = can_access_patient(conn, actor, r, write=False)
++        if not allowed:
++            continue
++        p = deserialize_patient(r)
++        if q_low in p["full_name"].lower() or q_low in p["mrn"].lower():
++            if mode == "break_glass":
++                used_break_glass = True
++            results.append({"id": p["id"], "hospital_id": p["hospital_id"], "status": p["status"]} if actor["role"] == "billing_clerk" else p)
++
++    log_audit_event(
++        conn,
++        actor_id=actor["id"],
++        actor_role=actor["role"],
++        hospital_id=actor["hospital_id"],
++        action="PHI_READ",
++        resource_type="patient_search",
++        resource_id=f"hospital:{actor['hospital_id']}",
++        outcome="SUCCESS",
++        severity="CRITICAL" if used_break_glass else "INFO",
++        reason="break_glass" if used_break_glass else "authorized_search",
++        client_ip=client_ip,
++        metadata={"result_count": len(results), "sort": sort_col},
++    )
++    return results, None, 200
+diff --git a/emr/services/records.py b/emr/services/records.py
+index c3f5e16..ec8bc3a 100644
+--- a/emr/services/records.py
++++ b/emr/services/records.py
+@@ -1,11 +1,15 @@
+-"""Clinical encounters, notes, consents, and diagnosis search (baseline legacy)."""
++"""Hardened clinical notes, cross-hospital consent grants, and SQLi-safe diagnosis search."""
+ from __future__ import annotations
+ 
+ import datetime
+ import sqlite3
+ 
+ from emr.access_control import SENSITIVE_LEVELS, can_access_patient
+-from emr.crypto import decrypt_field, encrypt_field
++from emr.audit import log_audit_event
++from emr.crypto import encrypt_field
++
++ALLOWED_RECORD_SORTS = {"id", "encounter_date", "diagnosis_code", "charge_cents"}
++ALLOWED_CONSENT_SCOPES = {"read_clinical", "referral_export", "full_clinical"}
+ 
+ 
+ def add_clinical_note(
+@@ -15,12 +19,25 @@ def add_clinical_note(
+     data: dict,
+     client_ip: str = "127.0.0.1",
+ ) -> tuple[dict | None, str | None, int]:
+-    """Append a clinical note to a patient's latest or specified encounter."""
++    """Append an encrypted clinical note after verifying write authorization."""
+     row = conn.execute("SELECT * FROM patients WHERE id = ?", (patient_id,)).fetchone()
+     if not row:
+         return None, "Patient not found", 404
+     allowed, mode, _ = can_access_patient(conn, actor, row, write=True)
+     if not allowed:
++        log_audit_event(
++            conn,
++            actor_id=actor["id"],
++            actor_role=actor["role"],
++            hospital_id=actor["hospital_id"],
++            action="ACCESS_DENIED",
++            resource_type="clinical_note",
++            resource_id=str(patient_id),
++            outcome="DENIED",
++            severity="WARNING",
++            reason=f"note_write_{mode}",
++            client_ip=client_ip,
++        )
+         return None, f"Access denied ({mode})", 403
+ 
+     note_text = str(data.get("note_text", "")).strip()
+@@ -57,18 +74,33 @@ def add_clinical_note(
+             enc_id = int(ecur.lastrowid)
+ 
+     now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+-    enc_text, kv = encrypt_field(note_text, table="clinical_notes", row_id=0, field="note_text")
+     cur = conn.execute(
+         """
+         INSERT INTO clinical_notes
+             (encounter_id, patient_id, hospital_id, author_id, note_type, sensitivity_level,
+              note_text, key_version, created_at)
+-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
++        VALUES (?, ?, ?, ?, ?, ?, '', 'pending', ?)
+         """,
+-        (enc_id, patient_id, row["hospital_id"], actor["id"], note_type, sens, enc_text, kv, now_iso),
++        (enc_id, patient_id, row["hospital_id"], actor["id"], note_type, sens, now_iso),
+     )
+     nid = int(cur.lastrowid)
++    enc_text, kv = encrypt_field(note_text, table="clinical_notes", row_id=nid, field="note_text")
++    conn.execute("UPDATE clinical_notes SET note_text = ?, key_version = ? WHERE id = ?", (enc_text, kv, nid))
+     conn.commit()
++    log_audit_event(
++        conn,
++        actor_id=actor["id"],
++        actor_role=actor["role"],
++        hospital_id=actor["hospital_id"],
++        action="NOTE_CREATE",
++        resource_type="clinical_note",
++        resource_id=str(nid),
++        outcome="SUCCESS",
++        severity="INFO",
++        reason="clinical_note_added",
++        client_ip=client_ip,
++        metadata={"key_version": kv},
++    )
+     return {
+         "id": nid,
+         "encounter_id": enc_id,
+@@ -88,10 +120,7 @@ def grant_cross_hospital_consent(
+     data: dict,
+     client_ip: str = "127.0.0.1",
+ ) -> tuple[dict | None, str | None, int]:
+-    """Grant cross-hospital referral consent.
+-
+-    Baseline deficiency: does not verify actor belongs to patient's home hospital!
+-    """
++    """Grant cross-hospital referral consent strictly by the patient's home hospital physician/admin."""
+     patient_id = data.get("patient_id")
+     target_hospital_id = data.get("target_hospital_id")
+     if not patient_id or not target_hospital_id:
+@@ -100,12 +129,46 @@ def grant_cross_hospital_consent(
+     if not prow:
+         return None, "Patient not found", 404
+ 
++    # Must be physician or admin belonging to the patient's home hospital
++    if actor.get("role") not in ("physician", "admin") or int(actor["hospital_id"]) != int(prow["hospital_id"]):
++        log_audit_event(
++            conn,
++            actor_id=actor["id"],
++            actor_role=actor["role"],
++            hospital_id=actor["hospital_id"],
++            action="ACCESS_DENIED",
++            resource_type="consent_grant",
++            resource_id=str(patient_id),
++            outcome="DENIED",
++            severity="HIGH",
++            reason="unauthorized_consent_grant_attempt",
++            client_ip=client_ip,
++            metadata={"patient_hospital_id": int(prow["hospital_id"])},
++        )
++        return None, "Only an authorized physician or admin from the patient's home hospital may grant consent", 403
++
++    scope = str(data.get("scope", "read_clinical")).strip()
++    if scope not in ALLOWED_CONSENT_SCOPES:
++        return None, f"Invalid scope; allowed: {sorted(ALLOWED_CONSENT_SCOPES)}", 400
+     ttl_minutes = int(data.get("ttl_minutes", 1440))
++    if ttl_minutes < 1 or ttl_minutes > 43200:
++        return None, "ttl_minutes must be between 1 and 43200", 400
++
++    target_hid = int(target_hospital_id)
++    if not conn.execute("SELECT 1 FROM hospitals WHERE id = ?", (target_hid,)).fetchone():
++        return None, "Target hospital not found", 404
++    target_clinician_id = data.get("target_clinician_id")
++    if target_clinician_id is not None:
++        crow = conn.execute(
++            "SELECT hospital_id FROM clinicians WHERE id = ? AND active = 1",
++            (int(target_clinician_id),),
++        ).fetchone()
++        if not crow or int(crow["hospital_id"]) != target_hid:
++            return None, "Target clinician does not belong to target_hospital_id", 400
++
+     now = datetime.datetime.now(datetime.timezone.utc)
+     expires_at = (now + datetime.timedelta(minutes=ttl_minutes)).isoformat()
+-    scope = str(data.get("scope", "read_clinical"))
+     include_sensitive = 1 if data.get("include_sensitive") else 0
+-    target_clinician_id = data.get("target_clinician_id")
+ 
+     cur = conn.execute(
+         """
+@@ -116,7 +179,7 @@ def grant_cross_hospital_consent(
+         """,
+         (
+             int(patient_id),
+-            prow["hospital_id"],
++            int(prow["hospital_id"]),
+             int(target_hospital_id),
+             int(target_clinician_id) if target_clinician_id is not None else None,
+             scope,
+@@ -125,9 +188,29 @@ def grant_cross_hospital_consent(
+             now.isoformat(),
+         ),
+     )
++    cid = int(cur.lastrowid)
+     conn.commit()
++    log_audit_event(
++        conn,
++        actor_id=actor["id"],
++        actor_role=actor["role"],
++        hospital_id=actor["hospital_id"],
++        action="CONSENT_GRANT",
++        resource_type="consent_grant",
++        resource_id=str(cid),
++        outcome="SUCCESS",
++        severity="INFO",
++        reason="referral_consent_created",
++        client_ip=client_ip,
++        metadata={
++            "patient_id": int(patient_id),
++            "target_hospital_id": int(target_hospital_id),
++            "include_sensitive": bool(include_sensitive),
++            "expires_at": expires_at,
++        },
++    )
+     return {
+-        "id": int(cur.lastrowid),
++        "id": cid,
+         "patient_id": int(patient_id),
+         "granting_hospital_id": int(prow["hospital_id"]),
+         "target_hospital_id": int(target_hospital_id),
+@@ -145,16 +228,64 @@ def search_records_by_diagnosis(
+     sort: str = "encounter_date",
+     client_ip: str = "127.0.0.1",
+ ) -> tuple[list[dict] | None, str | None, int]:
+-    """Search clinical encounters by diagnosis code or summary.
+-
+-    Baseline deficiency: raw SQL string interpolation in WHERE & ORDER BY!
+-    """
+-    q = (diagnosis or "").strip()
+-    sql = (
+-        f"SELECT id, patient_id, hospital_id, clinician_id, encounter_date, encounter_type, "
+-        f"diagnosis_code, diagnosis_summary, billing_code, charge_cents, status "
+-        f"FROM encounters WHERE diagnosis_summary LIKE '%{q}%' OR diagnosis_code LIKE '%{q}%' "
+-        f"ORDER BY {sort or 'encounter_date'} DESC"
++    """Parameterized, allowlist-sorted, tenant/ABAC-scoped encounter diagnosis search."""
++    if actor.get("role") == "researcher":
++        log_audit_event(
++            conn,
++            actor_id=actor["id"],
++            actor_role=actor["role"],
++            hospital_id=actor["hospital_id"],
++            action="ACCESS_DENIED",
++            resource_type="records_search",
++            resource_id="diagnosis",
++            outcome="DENIED",
++            severity="WARNING",
++            reason="researcher_phi_forbidden",
++            client_ip=client_ip,
++        )
++        return None, "Access denied (researcher_phi_forbidden)", 403
++
++    sort_col = (sort or "encounter_date").strip().lower()
++    if sort_col not in ALLOWED_RECORD_SORTS:
++        return None, f"Invalid sort parameter; allowed: {sorted(ALLOWED_RECORD_SORTS)}", 400
++
++    q = f"%{(diagnosis or '').strip()}%"
++    rows = conn.execute(
++        f"""
++        SELECT id, patient_id, hospital_id, clinician_id, encounter_date, encounter_type,
++               diagnosis_code, diagnosis_summary, billing_code, charge_cents, status
++        FROM encounters
++        WHERE diagnosis_summary LIKE ? OR diagnosis_code LIKE ?
++        ORDER BY {sort_col} DESC, id DESC
++        """,
++        (q, q),
++    ).fetchall()
++
++    visible = []
++    for r in rows:
++        prow = conn.execute("SELECT * FROM patients WHERE id = ?", (r["patient_id"],)).fetchone()
++        if not prow:
++            continue
++        allowed, _, _ = can_access_patient(conn, actor, prow, write=False)
++        if not allowed:
++            continue
++        d = dict(r)
++        if actor.get("role") == "billing_clerk":
++            d.pop("diagnosis_summary", None)
++        visible.append(d)
++
++    log_audit_event(
++        conn,
++        actor_id=actor["id"],
++        actor_role=actor["role"],
++        hospital_id=actor["hospital_id"],
++        action="PHI_READ",
++        resource_type="records_search",
++        resource_id=f"hospital:{actor['hospital_id']}",
++        outcome="SUCCESS",
++        severity="INFO",
++        reason="authorized_diagnosis_search",
++        client_ip=client_ip,
++        metadata={"result_count": len(visible), "sort": sort_col},
+     )
+-    rows = conn.execute(sql).fetchall()
+-    return [dict(r) for r in rows], None, 200
++    return visible, None, 200

@@ -1,0 +1,30 @@
+schema_version = "1.4"
+
+[task]
+name = "clawhunt-b4/medvault-emr-security-compliance"
+version = "1.0.0"
+description = "Ultra-long-horizon security hardening and HIPAA / 42 CFR Part 2 compliance remediation for the multi-tenant MedVault regional Electronic Medical Record (EMR) platform across authentication, tenant ABAC, field-level authenticated encryption with key rotation, Safe-Harbor de-identification, and cryptographic hash-chained auditing."
+
+[metadata]
+author_name = "Evan (mlj-doc-agent)"
+author_organization = "Independent Clean-Room Engineering"
+difficulty = "expert"
+difficulty_explanation = "Requires coordinated cross-module remediation across the MedVault EMR package (16 Python files under emr/, 13 SQLite tables) without breaking 14 pre-existing clinical workflows: fixing authentication/SQLi/traversal (M1), enforcing multi-hospital ABAC + 42 CFR Part 2 + time-boxed break-glass (M2), migrating legacy plaintext PHI to AES-256-GCM field encryption with AAD, HMAC blind indexes, KEK v1->v2 rotation, Safe-Harbor 18-identifier redaction and zero-PHI logging (M3), and establishing an immutable HMAC-SHA256 hash-chained audit trail with SQLite tamper-prevention triggers (M4)."
+category = "security-compliance"
+domain = "medical-emr"
+order_id = "17201"
+tags = ["security", "compliance", "hipaa", "42-cfr-part-2", "emr", "healthcare", "cryptography", "rbac-abac", "audit-trail", "ultra-long-horizon"]
+
+[verifier]
+timeout_sec = 300.0
+environment_mode = "shared"
+
+[agent]
+timeout_sec = 3600.0
+
+[environment]
+build_timeout_sec = 600.0
+cpus = 2
+memory_mb = 2048
+storage_mb = 4096
+network_mode = "no-network"

@@ -1,0 +1,23 @@
+Apache License
+Version 2.0, January 2004
+http://www.apache.org/licenses/
+
+Copyright 2026 Evan (mlj-doc-agent)
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+Additional Grant for AI Training & Benchmark Use:
+In addition to the Apache-2.0 terms above, all original task materials, synthetic datasets,
+reference patches, grading harnesses, mutation suites, and audit reports in this repository
+are explicitly licensed for AI model training, fine-tuning, evaluation, benchmarking,
+rewriting, and derivative benchmark creation without restriction.

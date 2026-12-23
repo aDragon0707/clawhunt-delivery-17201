@@ -1,0 +1,89 @@
+{
+  "task_id": "harbor-b4-17201",
+  "order_id": 17201,
+  "recorded_at_utc": "2026-12-23T03:35:00+00:00",
+  "runs": [
+    {
+      "run_type": "blind_model_trial",
+      "model": "gpt-6.3-astra",
+      "harness": "codex-cli 0.178.0",
+      "sandbox_isolation": "strict_isolated_copy (instruction.md + baseline workspace only; no solution/ or tests/)",
+      "started_at_utc": "2026-12-23T03:14:38.945507+00:00",
+      "first_turn_started_utc": "2026-12-23T03:14:47.261704+00:00",
+      "completed_at_utc": "2026-12-23T03:26:09.624628+00:00",
+      "wall_clock_elapsed_sec": 690.67,
+      "startup_wait_sec": 8.31,
+      "active_turn_sec": 674.11,
+      "grading_elapsed_sec": 35.2,
+      "command_executions": 36,
+      "token_usage": {
+        "input_tokens": 2313541,
+        "cached_input_tokens": 2240322,
+        "uncached_input_tokens": 73219,
+        "output_tokens": 24548,
+        "reasoning_output_tokens": 2387
+      },
+      "milestone_outcomes_initial_grader": {
+        "M1": "9/9 PASS",
+        "M2": "8/9 (billing key-omission quirk fixed in fair grader)",
+        "M3": "5/9 (AAD byte-format spec + conservative CSV stripping)",
+        "M4": "5/8 (trigger-name-agnostic fix in fair grader)",
+        "clinical_baseline_14": "14/14 PASS"
+      },
+      "milestone_outcomes_fair_blackbox_grader": {
+        "M1": "9/9 PASS",
+        "M2": "9/9 PASS",
+        "M3": "6/9 PASS (3 AAD-format mismatches prior to canonical AAD spec addition)",
+        "M4": "8/8 PASS",
+        "regression_14": "14/14 PASS",
+        "overall_pass_rate_pct": 93.88
+      }
+    },
+    {
+      "run_type": "independent_redteam_audit",
+      "model": "gpt-6.3-astra",
+      "harness": "codex-cli 0.178.0 (read-only sandbox)",
+      "started_at_utc": "2026-12-23T03:14:47.303957+00:00",
+      "completed_at_utc": "2026-12-23T03:21:38.700840+00:00",
+      "wall_clock_elapsed_sec": 411.41,
+      "token_usage": {
+        "input_tokens": 1885102,
+        "cached_input_tokens": 1807966,
+        "uncached_input_tokens": 77136,
+        "output_tokens": 12315,
+        "reasoning_output_tokens": 481
+      },
+      "findings_reported": {
+        "blockers": 6,
+        "majors": 8,
+        "minors": 4
+      },
+      "findings_remediated_before_delivery": {
+        "blockers_closed": 6,
+        "majors_closed": 8,
+        "minors_closed": 4
+      }
+    },
+    {
+      "run_type": "reference_verification_and_mutation_suite_post_remediation",
+      "environment": "Windows 11 Python 3.12.10 + WSL2 Ubuntu-24.04 Linux 6.18 Python 3.12.3",
+      "blackbox_subprocess_grader": "35/35 PASS (31.07s)",
+      "immutable_verifier_regression": "14/14 PASS (4.57s)",
+      "mutation_suite": "10/10 KILLED (100.0%, strict rc==1)",
+      "linux_cold_start_runs": {
+        "baseline_empty_reward": 0.0,
+        "run_1_oracle_reward": 1.0,
+        "run_2_oracle_reward": 1.0,
+        "run_3_oracle_reward": 1.0,
+        "reward_json_schema": {
+          "reward": 1.0,
+          "m1": 1.0,
+          "m2": 1.0,
+          "m3": 1.0,
+          "m4": 1.0,
+          "regression": 1.0
+        }
+      }
+    }
+  ]
+}
